@@ -36,13 +36,8 @@ int main(int argc, char *argv[]) {
 
     // setup cuBLAS and cuBLASLt
     cublasCheck(cublasCreate(&cublas_handle));
-    // TF32 precision is equivalent to torch.set_float32_matmul_precision('high')
-    int enable_tf32 = deviceProp.major >= 8 ? 1 : 0;
-    enable_tf32 = 0; // NOTE: disable TF32 for testing!!!
-    printf("enable_tf32: %d\n", enable_tf32);
-    cublas_compute_type = enable_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-    cublasMath_t cublas_math_mode = enable_tf32 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
-    cublasCheck(cublasSetMathMode(cublas_handle, cublas_math_mode));
+    // Group 19 (Lasse): test in the Tensor Core mode from LLMC_TC. The default (off) is strict FP32, as before.
+    setup_tensor_core_mode(deviceProp);
 
     // build the GPT-2 model from a checkpoint
     GPT2 model;

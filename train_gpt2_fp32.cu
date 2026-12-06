@@ -62,6 +62,56 @@ void cublasCheck(cublasStatus_t status, const char *file, int line)
 static cublasComputeType_t cublas_compute_type;
 cublasHandle_t cublas_handle;
 
+// ----------------------------------------------------------------------------
+// Group 19 (Lasse): Tensor Core mode for the 8 cuBLAS matmuls
+// (attention_forward, matmul_backward, attention_backward).
+// The data stays FP32 in memory. The compute type only tells cuBLAS how it may compute inside the matmul:
+//   off  -> CUBLAS_COMPUTE_32F            strict FP32 on the normal CUDA cores (our baseline, on every GPU)
+//   tf32 -> CUBLAS_COMPUTE_32F_FAST_TF32  TF32 on the Tensor Cores (needs compute capability 8.0+, e.g. the H100)
+//   fp16 -> CUBLAS_COMPUTE_32F_FAST_16F   FP16 on the Tensor Cores (T4 and H100)
+// The mode is chosen when the program starts, with the environment variable LLMC_TC (default: off).
+
+void setup_tensor_core_mode(const cudaDeviceProp& deviceProp) {
+    const char* mode = getenv("LLMC_TC");
+    if (mode == NULL || mode[0] == '\0') { mode = "off"; }
+    if (strcmp(mode, "off") == 0) {
+        cublas_compute_type = CUBLAS_COMPUTE_32F;
+    } else if (strcmp(mode, "tf32") == 0 && deviceProp.major >= 8) {
+        cublas_compute_type = CUBLAS_COMPUTE_32F_FAST_TF32;
+    } else if (strcmp(mode, "fp16") == 0) {
+        cublas_compute_type = CUBLAS_COMPUTE_32F_FAST_16F;
+    } else {
+        printf("LLMC_TC=%s is unknown or not supported on this GPU (use off, fp16, or tf32 from compute capability 8.0)\n", mode);
+        exit(EXIT_FAILURE);
+    }
+    // The compute type of each call decides; the math mode only stays at its default.
+    cublasCheck(cublasSetMathMode(cublas_handle, CUBLAS_DEFAULT_MATH));
+    printf("| Tensor Core mode      | %-50s |\n", mode);
+}
+
+// Same arguments as cublasSgemm, but computed with cublas_compute_type, so the Tensor Core mode applies.
+// A, B and C stay FP32 (CUDA_R_32F).
+void cublas_gemm(cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,
+                 const float* alpha, const float* A, int lda, const float* B, int ldb,
+                 const float* beta, float* C, int ldc) {
+    cublasCheck(cublasGemmEx(cublas_handle, transa, transb, m, n, k,
+                             alpha, A, CUDA_R_32F, lda, B, CUDA_R_32F, ldb,
+                             beta, C, CUDA_R_32F, ldc,
+                             cublas_compute_type, CUBLAS_GEMM_DEFAULT));
+}
+
+// Same arguments as cublasSgemmStridedBatched, with the Tensor Core mode (see cublas_gemm).
+void cublas_gemm_strided_batched(cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,
+                                 const float* alpha, const float* A, int lda, long long strideA,
+                                 const float* B, int ldb, long long strideB,
+                                 const float* beta, float* C, int ldc, long long strideC, int batchCount) {
+    cublasCheck(cublasGemmStridedBatchedEx(cublas_handle, transa, transb, m, n, k,
+                                           alpha, A, CUDA_R_32F, lda, strideA,
+                                           B, CUDA_R_32F, ldb, strideB,
+                                           beta, C, CUDA_R_32F, ldc, strideC, batchCount,
+                                           cublas_compute_type, CUBLAS_GEMM_DEFAULT));
+}
+
 namespace cg = cooperative_groups;
 
 // ----------------------------------------------------------------------------
@@ -759,10 +809,11 @@ void attention_forward(float* out, float* qkvr, float* att,
     cudaCheck(cudaGetLastError());
 
     // batched matrix multiply with cuBLAS
+    // Group 19 (Lasse): via cublas_gemm_strided_batched, so the Tensor Core mode applies
     const float alpha = 1.0f;
     const float beta = 0.0f;
     float* preatt = inp;
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, T, T, HS, &alpha, k, HS, T * HS, q, HS, T * HS, &beta, preatt, T, T * T, B * NH));
+    cublas_gemm_strided_batched(CUBLAS_OP_T, CUBLAS_OP_N, T, T, HS, &alpha, k, HS, T * HS, q, HS, T * HS, &beta, preatt, T, T * T, B * NH);
 
     // multiply all elements of preatt elementwise by scale
     float scale = 1.0 / sqrtf(HS);
@@ -773,7 +824,7 @@ void attention_forward(float* out, float* qkvr, float* att,
     // new approach: first cuBLAS another batched matmul
     float* vaccum = inp;
     // y = att @ v # (B, nh, T, T) @ (B, nh, T, hs) -> (B, nh, T, hs)
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, HS, T, T, &alpha, v, HS, T * HS, att, T, T * T, &beta, vaccum, HS, T * HS, B * NH));
+    cublas_gemm_strided_batched(CUBLAS_OP_N, CUBLAS_OP_N, HS, T, T, &alpha, v, HS, T * HS, att, T, T * T, &beta, vaccum, HS, T * HS, B * NH);
 
     // now unpermute
     // y = y.transpose(1, 2).contiguous().view(B, T, C) # re-assemble all head outputs side by side
@@ -808,10 +859,11 @@ void matmul_backward(float* dinp, float* dweight, float* dbias,
                      int B, int T, int C, int OC) {
     float one = 1.0f;
     float zero = 0.0f;
+    // Group 19 (Lasse): via cublas_gemm, so the Tensor Core mode applies
     // backward to input, uses = in the backward pass (set the gradient)
-    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one, weight, C, dout, OC, &zero, dinp, C));
+    cublas_gemm(CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one, weight, C, dout, OC, &zero, dinp, C);
     // backward to weight, uses += in the backward pass (accumulate the gradient)
-    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B*T, &one, inp, C, dout, OC, &one, dweight, C));
+    cublas_gemm(CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B*T, &one, inp, C, dout, OC, &one, dweight, C);
     // backward to bias, if given, does a +=
     if (dbias != NULL) {
         const int block_size = 1024;
@@ -855,19 +907,20 @@ void attention_backward(float* dinp, float* dqkvr, float* dpreatt, float* datt, 
     int num_blocks = CEIL_DIV(B * T * C, block_size);
     unpermute_kernel_backward<<<num_blocks, block_size>>>(scratch, dout, B, T, NH, HS);
     cudaCheck(cudaGetLastError());
+    // Group 19 (Lasse): the 4 matmuls below go through cublas_gemm_strided_batched, so the Tensor Core mode applies
     // backward into datt
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, T, T, HS, &one, v, HS, T * HS, scratch, HS, T * HS, &zero, datt, T, T * T, B * NH));
+    cublas_gemm_strided_batched(CUBLAS_OP_T, CUBLAS_OP_N, T, T, HS, &one, v, HS, T * HS, scratch, HS, T * HS, &zero, datt, T, T * T, B * NH);
     // backward into dv
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, HS, T, T, &one, scratch, HS, T * HS, att, T, T * T, &zero, dv, HS, T * HS, B * NH));
+    cublas_gemm_strided_batched(CUBLAS_OP_N, CUBLAS_OP_T, HS, T, T, &one, scratch, HS, T * HS, att, T, T * T, &zero, dv, HS, T * HS, B * NH);
     // backward into preatt
     int hs = C / NH; // head size
     float scale = 1.0f / sqrtf(hs);
     softmax_autoregressive_backward_kernel<<<dim3(T / 4, B * NH), 256>>>(dpreatt, datt, att, B, T, C, scale);
     cudaCheck(cudaGetLastError());
     // backward into q
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, HS, T, T, &one, k, HS, T * HS, dpreatt, T, T * T, &zero, dq, HS, T * HS, B * NH));
+    cublas_gemm_strided_batched(CUBLAS_OP_N, CUBLAS_OP_N, HS, T, T, &one, k, HS, T * HS, dpreatt, T, T * T, &zero, dq, HS, T * HS, B * NH);
     // backward into k
-    cublasCheck(cublasSgemmStridedBatched(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, HS, T, T, &one, q, HS, T * HS, dpreatt, T, T * T, &zero, dk, HS, T * HS, B * NH));
+    cublas_gemm_strided_batched(CUBLAS_OP_N, CUBLAS_OP_T, HS, T, T, &one, q, HS, T * HS, dpreatt, T, T * T, &zero, dk, HS, T * HS, B * NH);
     // backward into inp
     num_blocks = CEIL_DIV(B * NH * T * HS, block_size);
     permute_kernel_backward<<<num_blocks, block_size>>>(dinp, dq, dk, dv, B, T, NH, HS);
@@ -1611,13 +1664,9 @@ int main(int argc, char *argv[]) {
     cudaGetDeviceProperties(&deviceProp, deviceIdx);
     // setup cuBLAS and cuBLASLt
     cublasCheck(cublasCreate(&cublas_handle));
-    // TF32 precision is equivalent to torch.set_float32_matmul_precision('high')
-    int enable_tf32 = deviceProp.major >= 8 ? 1 : 0;
-    cublas_compute_type = enable_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-    cublasMath_t cublas_math_mode = enable_tf32 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
-    cublasCheck(cublasSetMathMode(cublas_handle, cublas_math_mode));
     printf("| device                | %-50s |\n", deviceProp.name);
-    printf("| TF32                  | %-50s |\n", enable_tf32 ? "enabled" : "disabled");
+    // Group 19 (Lasse): Tensor Core mode from LLMC_TC, instead of TF32 switched on automatically from compute capability 8.0
+    setup_tensor_core_mode(deviceProp);
     printf("+-----------------------+----------------------------------------------------+\n");
 
     // build the GPT-2 model from a checkpoint
