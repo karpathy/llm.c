@@ -1,0 +1,21 @@
+configuration,category,ms_per_step,percent_of_gpu_time
+baseline,cuBLAS matmuls: backward + attention,475.0,61.7
+baseline,Forward matmul (hand-written),225.2,29.3
+baseline,Attention (non-matmul),26.2,3.4
+baseline,GELU,10.7,1.4
+baseline,Optimizer (AdamW),9.8,1.3
+baseline,LayerNorm,7.3,0.9
+baseline,Classifier + loss,6.8,0.9
+baseline,Bias gradient,5.6,0.7
+baseline,Residual,2.6,0.3
+baseline,Embedding,0.2,0.0
+tensor_cores,Forward matmul (hand-written),220.5,55.2
+tensor_cores,cuBLAS matmuls: backward + attention,110.1,27.6
+tensor_cores,Attention (non-matmul),26.1,6.5
+tensor_cores,GELU,10.6,2.7
+tensor_cores,Optimizer (AdamW),9.7,2.4
+tensor_cores,LayerNorm,7.3,1.8
+tensor_cores,Classifier + loss,6.7,1.7
+tensor_cores,Bias gradient,5.6,1.4
+tensor_cores,Residual,2.6,0.7
+tensor_cores,Embedding,0.2,0.1

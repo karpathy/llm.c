@@ -1,0 +1,3 @@
+configuration,ms_per_step,tokens_per_s,speedup_vs_baseline,val_loss,test_ok,commit
+baseline,766.6,5343,1.0,3.59641,1,cd02d53
+tensor_cores,394.2,10391,1.94,3.596252,0,cd02d53
