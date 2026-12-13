@@ -160,14 +160,29 @@ def spin(output):
 
 # -----------------------------------------------------------------------------
 
-if __name__== '__main__':
-    parser=argparse.ArgumentParser()
+def str2bool(v):
+    if isinstance(v, bool):
+        return v
+    lower = v.lower()
+    if lower in ("yes", "true", "t", "y", "1"):
+        return True
+    if lower in ("no", "false", "f", "n", "0"):
+        return False
+    raise argparse.ArgumentTypeError(f"Boolean value expected, got {v!r}")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser()
     parser.add_argument("--input", "-i", help="The name of the llm.c model.bin file", type=str, required=True)
-    parser.add_argument("--output","-o",  help="The Hugging Face output model directory", type=str, required=True)
+    parser.add_argument("--output", "-o", help="The Hugging Face output model directory", type=str, required=True)
     parser.add_argument("--dtype", "-d", help="Output as either float32 or bfloat16 (default)", type=str, default="bfloat16")
-    parser.add_argument("--push", "-p", help="Push the model to your Hugging Face account", type=bool, default=False)
-    parser.add_argument("--spin", "-s", help="Take the model for a spin at the end?", type=bool, default=True)
-    args = parser.parse_args()
+    parser.add_argument("--push", "-p", help="Push the model to your Hugging Face account", type=str2bool, default=False)
+    parser.add_argument("--spin", "-s", help="Take the model for a spin at the end?", type=str2bool, default=True)
+    return parser
+
+
+if __name__ == '__main__':
+    args = build_parser().parse_args()
     convert(args.input, args.output, args.push, args.dtype)
     if args.spin:
         spin(args.output)
