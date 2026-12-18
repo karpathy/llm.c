@@ -825,8 +825,9 @@ class DistributedShardedDataLoader:
         y = (buf[1:]).view(B, T) # targets
         # advance the start pointer in current shard
         self.current_position += B * T * self.num_processes
-        # if loading the next batch would be out of bounds advance the shard
-        if self.current_position + (B * T * self.num_processes + 1) > len(self.tokens):
+        # All ranks must check the same global batch boundary, including the last target.
+        batch_start = self.current_position - self.process_rank * B * T
+        if batch_start + B * T * self.num_processes + 1 > len(self.tokens):
             self.advance()
         return x, y
 
