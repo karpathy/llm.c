@@ -312,7 +312,10 @@ void evalloader_reset(EvalLoader *loader) {
     // determine the start and end example indices for this process
     loader->start_example_index = examples_per_process * loader->process_rank;
     loader->end_example_index = examples_per_process * (loader->process_rank + 1);
-    // crop the end example index to the total number of examples
+    // Clamp both endpoints: trailing ranks may have no examples to read.
+    if (loader->start_example_index > loader->num_examples) {
+        loader->start_example_index = loader->num_examples;
+    }
     if (loader->end_example_index > loader->num_examples) {
         loader->end_example_index = loader->num_examples;
     }

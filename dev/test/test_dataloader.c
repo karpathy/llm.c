@@ -266,6 +266,51 @@ void test_multiprocess_shuffled(void) {
     printf("OK\n");
 }
 
+void test_eval_uneven_shards(void) {
+    printf("test_eval_uneven_shards... ");
+    const char *filename = "eval_uneven_shards.bin";
+    enum { NUM_EXAMPLES = 5, NUM_PROCESSES = 4 };
+    // One context token and four single-token completions.
+    uint16_t example[] = {
+        UINT16_MAX, 0, 0, 0, ASSUMED_NUM_COMPLETIONS, 1, 10,
+        1, 11, 1, 12, 1, 13, 1, 14
+    };
+    example[1] = sizeof(example);
+    int header[HEADER_SIZE] = {20240522, 1, NUM_EXAMPLES, sizeof(example)};
+    FILE *file = fopenCheck(filename, "wb");
+    fwriteCheck(header, sizeof(int), HEADER_SIZE, file);
+    for (int i = 0; i < NUM_EXAMPLES; i++) {
+        example[2] = i;
+        example[6] = 10 + i;
+        fwriteCheck(example, sizeof(example), 1, file);
+    }
+    fcloseCheck(file);
+
+    int seen[NUM_EXAMPLES] = {0};
+    for (int rank = 0; rank < NUM_PROCESSES; rank++) {
+        EvalLoader loader;
+        evalloader_init(&loader, filename, ASSUMED_NUM_COMPLETIONS, 8, rank, NUM_PROCESSES);
+        assert(loader.num_batches == 2);
+        if (rank == NUM_PROCESSES - 1) {
+            assert(loader.start_example_index == NUM_EXAMPLES);
+            assert(loader.end_example_index == NUM_EXAMPLES);
+        }
+        for (int batch = 0; batch < loader.num_batches; batch++) {
+            int index = loader.current_example_index;
+            evalloader_next_batch(&loader);
+            if (loader.mask[0]) {
+                assert(index < NUM_EXAMPLES);
+                assert(loader.inputs[0] == 10 + index);
+                seen[index]++;
+            }
+        }
+        evalloader_free(&loader);
+    }
+    checkEquals(seen, NUM_EXAMPLES, 1);
+    remove(filename);
+    printf("OK\n");
+}
+
 int main(void) {
 
     // generate a few dummy shards of data with incrementing tokens
@@ -293,6 +338,7 @@ int main(void) {
     test_multiprocess_simple();
     test_shuffled();
     test_multiprocess_shuffled();
+    test_eval_uneven_shards();
 
     // clean up the shards
     for (int shard_id = 0; shard_id < num_shards; shard_id++) {
