@@ -36,6 +36,8 @@ int main(int argc, char *argv[]) {
 
     // setup cuBLAS and cuBLASLt
     cublasCheck(cublasCreate(&cublas_handle));
+    // Group 19 (Barnabas): setup cuBLASLt
+    setup_cublaslt();
     // Group 19 (Lasse): test in the Tensor Core mode from LLMC_TC. The default (off) is strict FP32, as before.
     setup_tensor_core_mode(deviceProp);
 
@@ -224,6 +226,7 @@ int main(int argc, char *argv[]) {
     free(expected_grads_memory);
     free(calculated_grads_memory);
     gpt2_free(&model);
+    cleanup_cublaslt();
     cublasCheck(cublasDestroy(cublas_handle));
 
     return 0;

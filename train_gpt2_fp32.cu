@@ -22,6 +22,7 @@ the layernorms are connected to the residuals so we += in layernorm backward.
 
 // GPU / CUDA related
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -80,6 +81,45 @@ cublasHandle_t cublas_handle;
 #ifndef USE_FP16_MASTER_CACHE
 #define USE_FP16_MASTER_CACHE 0
 #endif
+
+// Group 19 (Barnabas): matmul_forward implementation selection (original by default) and selective precision (on by default)
+#define MATMUL_FORWARD_ORIGINAL 0
+#define MATMUL_FORWARD_CUBLAS 1
+#define MATMUL_FORWARD_CUBLASLT 2
+
+#ifndef MATMUL_FORWARD_IMPL
+#define MATMUL_FORWARD_IMPL MATMUL_FORWARD_ORIGINAL
+#endif
+
+#ifndef MATMUL_FORWARD_USE_SELECTIVE_PRECISION
+#define MATMUL_FORWARD_USE_SELECTIVE_PRECISION 1
+#endif
+
+#if MATMUL_FORWARD_IMPL < MATMUL_FORWARD_ORIGINAL || MATMUL_FORWARD_IMPL > MATMUL_FORWARD_CUBLASLT
+#error "MATMUL_FORWARD_IMPL must be 0 (original), 1 (cuBLAS), or 2 (cuBLASLt fused bias)"
+#endif
+
+#if MATMUL_FORWARD_IMPL == MATMUL_FORWARD_CUBLASLT
+static cublasLtHandle_t cublaslt_handle;
+static void* cublaslt_workspace = NULL;
+static const size_t cublaslt_workspace_size = 32 * 1024 * 1024;
+#endif
+
+// Group 19 (Barnabas): setup and cleanup for cublasLt
+void setup_cublaslt() {
+#if MATMUL_FORWARD_IMPL == MATMUL_FORWARD_CUBLASLT
+    cublasCheck(cublasLtCreate(&cublaslt_handle));
+    cudaCheck(cudaMalloc(&cublaslt_workspace, cublaslt_workspace_size));
+#endif
+}
+
+void cleanup_cublaslt() {
+#if MATMUL_FORWARD_IMPL == MATMUL_FORWARD_CUBLASLT
+    cudaCheck(cudaFree(cublaslt_workspace));
+    cublaslt_workspace = NULL;
+    cublasCheck(cublasLtDestroy(cublaslt_handle));
+#endif
+}
 
 #if USE_FP16_MATMUL
 static __half* g_fp16_bufA = NULL;
@@ -197,7 +237,8 @@ void setup_tensor_core_mode(const cudaDeviceProp& deviceProp) {
 // A, B and C stay FP32 (CUDA_R_32F).
 void cublas_gemm(cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,
                  const float* alpha, const float* A, int lda, const float* B, int ldb,
-                 const float* beta, float* C, int ldc) {
+                 const float* beta, float* C, int ldc,
+                 cublasComputeType_t compute_type = cublas_compute_type) {
 #if USE_FP16_MATMUL
     int colsA = (transa == CUBLAS_OP_N) ? k : m;
     int colsB = (transb == CUBLAS_OP_N) ? n : k;
@@ -230,7 +271,7 @@ void cublas_gemm(cublasOperation_t transa, cublasOperation_t transb, int m, int 
     cublasCheck(cublasGemmEx(cublas_handle, transa, transb, m, n, k,
                              alpha, A, CUDA_R_32F, lda, B, CUDA_R_32F, ldb,
                              beta, C, CUDA_R_32F, ldc,
-                             cublas_compute_type, CUBLAS_GEMM_DEFAULT));
+                             compute_type, CUBLAS_GEMM_DEFAULT));
 #endif
 }
 
@@ -822,6 +863,7 @@ __device__ void st_vec(float* address, float4 val) {
     *reinterpret_cast<float4*>(address) = val;
 }
 
+#if MATMUL_FORWARD_IMPL == MATMUL_FORWARD_ORIGINAL
 __global__ void __launch_bounds__(16*16, 2) matmul_forward_kernel4(float* out,
                                                                    const float* inp, const float* weight, const float* bias,
                                                                    int C, int OC) {
@@ -893,6 +935,17 @@ __global__ void __launch_bounds__(16*16, 2) matmul_forward_kernel4(float* out,
         }
     }
 }
+#endif
+
+// Group 19 (Barnabas): kernel to add bias to the output of matmul when using cuBLAS GEMM
+#if MATMUL_FORWARD_IMPL == MATMUL_FORWARD_CUBLAS
+__global__ void matmul_forward_add_bias_kernel(float* out, const float* bias, int N, int OC) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < N) {
+        out[idx] += bias[idx % OC];
+    }
+}
+#endif
 
 
 // ----------------------------------------------------------------------------
@@ -930,7 +983,8 @@ void layernorm_forward(float* out, float* mean, float* rstd,
 }
 
 // kernel 1 is the most naive matmul kernel
-void matmul_forward(float* out,
+#if MATMUL_FORWARD_IMPL == MATMUL_FORWARD_ORIGINAL
+void matmul_forward_original(float* out,
                     const float* inp, const float* weight, const float* bias,
                     int B, int T, int C, int OC) {
     // out is (B,T,OC). OC is short for "output channels", e.g. OC = 4 * C
@@ -941,6 +995,122 @@ void matmul_forward(float* out,
     dim3 blockDim(sqrt_block_size, sqrt_block_size);
     matmul_forward_kernel4<<<gridDim, blockDim>>>(out, inp, weight, bias, C, OC);
     cudaCheck(cudaGetLastError());
+}
+#endif
+
+// Group 19 (Barnabas): matmul kernel using cuBLAS GEMM and adding bias afterwards
+#if MATMUL_FORWARD_IMPL == MATMUL_FORWARD_CUBLAS
+void matmul_forward_cublas(float* out,
+                           const float* inp, const float* weight, const float* bias,
+                           int B, int T, int C, int OC) {
+    const float one = 1.0f;
+    const float zero = 0.0f;
+
+    #if MATMUL_FORWARD_USE_SELECTIVE_PRECISION
+    cublasComputeType_t compute_type = (bias == NULL) ? CUBLAS_COMPUTE_32F : cublas_compute_type;
+    #else
+    cublasComputeType_t compute_type = cublas_compute_type;
+    #endif
+
+    // perform the matrix multiplication using cuBLAS GEMM
+    cublas_gemm(CUBLAS_OP_T, CUBLAS_OP_N, OC, B * T, C, &one, weight, C, inp, C, &zero, out, OC, compute_type);
+
+    // add bias to the output if necessary
+    if (bias != NULL) {
+        const int N = B * T * OC;
+        const int block_size = 256;
+        const int grid_size = CEIL_DIV(N, block_size);
+        matmul_forward_add_bias_kernel<<<grid_size, block_size>>>(out, bias, N, OC);
+        cudaCheck(cudaGetLastError());
+    }
+}
+#endif
+
+// Group 19 (Barnabas): matmul kernel using cuBLASLt GEMM and adding bias in the epilogue
+#if MATMUL_FORWARD_IMPL == MATMUL_FORWARD_CUBLASLT
+void matmul_forward_cublaslt(float* out,
+                             const float* inp, const float* weight, const float* bias,
+                             int B, int T, int C, int OC) {
+    
+    if (bias != NULL && ((uintptr_t)bias % 16) != 0) {
+        fprintf(stderr, "cuBLASLt bias pointer must be 16-byte aligned\n");
+        exit(EXIT_FAILURE);
+    }
+
+    cublasLtMatmulDesc_t operation_desc;
+    cublasLtMatmulPreference_t preference;
+    cublasLtMatrixLayout_t weight_layout;
+    cublasLtMatrixLayout_t input_layout;
+    cublasLtMatrixLayout_t output_layout;
+    cublasLtMatmulHeuristicResult_t heuristic;
+    cublasOperation_t transa = CUBLAS_OP_T;
+    cublasOperation_t transb = CUBLAS_OP_N;
+    cudaDataType_t bias_type = CUDA_R_32F;
+
+    cublasLtEpilogue_t epilogue = (bias == NULL) ? CUBLASLT_EPILOGUE_DEFAULT : CUBLASLT_EPILOGUE_BIAS;
+
+    #if MATMUL_FORWARD_USE_SELECTIVE_PRECISION
+    cublasComputeType_t compute_type = (bias == NULL) ? CUBLAS_COMPUTE_32F : cublas_compute_type;
+    #else
+    cublasComputeType_t compute_type = cublas_compute_type;
+    #endif
+
+    // create operation descriptor with attributes
+    cublasCheck(cublasLtMatmulDescCreate(&operation_desc, compute_type, CUDA_R_32F));
+    cublasCheck(cublasLtMatmulDescSetAttribute(operation_desc, CUBLASLT_MATMUL_DESC_TRANSA, &transa, sizeof(transa)));
+    cublasCheck(cublasLtMatmulDescSetAttribute(operation_desc, CUBLASLT_MATMUL_DESC_TRANSB, &transb, sizeof(transb)));
+    cublasCheck(cublasLtMatmulDescSetAttribute(operation_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+    if (bias != NULL) {
+        cublasCheck(cublasLtMatmulDescSetAttribute(operation_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type)));
+        cublasCheck(cublasLtMatmulDescSetAttribute(operation_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+    }
+
+    // create matrix layouts for weight, input, and output
+    cublasCheck(cublasLtMatrixLayoutCreate(&weight_layout, CUDA_R_32F, C, OC, C));
+    cublasCheck(cublasLtMatrixLayoutCreate(&input_layout, CUDA_R_32F, C, B * T, C));
+    cublasCheck(cublasLtMatrixLayoutCreate(&output_layout, CUDA_R_32F, OC, B * T, OC));
+
+    // create preference and set workspace size
+    cublasCheck(cublasLtMatmulPreferenceCreate(&preference));
+    cublasCheck(cublasLtMatmulPreferenceSetAttribute(preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &cublaslt_workspace_size, sizeof(cublaslt_workspace_size)));
+
+    // get heuristic for the best algorithm
+    int heuristic_result = 0;
+    cublasCheck(cublasLtMatmulAlgoGetHeuristic(cublaslt_handle, operation_desc,
+                                                weight_layout, input_layout, output_layout, output_layout,
+                                                preference, 1, &heuristic, &heuristic_result));
+    if (heuristic_result == 0) {
+        fprintf(stderr, "No cuBLASLt algorithm found for matmul_forward\n");
+        exit(EXIT_FAILURE);
+    }
+
+    const float one = 1.0f;
+    const float zero = 0.0f;
+
+    // perform the matrix multiplication using cuBLASLt GEMM
+    cublasCheck(cublasLtMatmul(cublaslt_handle, operation_desc,
+                               &one, weight, weight_layout, inp, input_layout, &zero,
+                               out, output_layout, out, output_layout, &heuristic.algo,
+                               cublaslt_workspace, cublaslt_workspace_size, 0));
+                           
+    cublasCheck(cublasLtMatmulPreferenceDestroy(preference));
+    cublasCheck(cublasLtMatmulDescDestroy(operation_desc));
+    cublasCheck(cublasLtMatrixLayoutDestroy(weight_layout));
+    cublasCheck(cublasLtMatrixLayoutDestroy(input_layout));
+    cublasCheck(cublasLtMatrixLayoutDestroy(output_layout));
+}
+#endif
+
+void matmul_forward(float* out,
+                    const float* inp, const float* weight, const float* bias,
+                    int B, int T, int C, int OC) {
+#if MATMUL_FORWARD_IMPL == MATMUL_FORWARD_ORIGINAL
+    matmul_forward_original(out, inp, weight, bias, B, T, C, OC);
+#elif MATMUL_FORWARD_IMPL == MATMUL_FORWARD_CUBLAS
+    matmul_forward_cublas(out, inp, weight, bias, B, T, C, OC);
+#else
+    matmul_forward_cublaslt(out, inp, weight, bias, B, T, C, OC);
+#endif
 }
 
 void attention_forward(float* out, float* qkvr, float* att,
@@ -1828,6 +1998,7 @@ int main(int argc, char *argv[]) {
     cudaGetDeviceProperties(&deviceProp, deviceIdx);
     // setup cuBLAS and cuBLASLt
     cublasCheck(cublasCreate(&cublas_handle));
+    setup_cublaslt();
     printf("| device                | %-50s |\n", deviceProp.name);
     // Group 19 (Lasse): Tensor Core mode from LLMC_TC, instead of TF32 switched on automatically from compute capability 8.0
     setup_tensor_core_mode(deviceProp);
@@ -1843,6 +2014,22 @@ int main(int argc, char *argv[]) {
     printf("| fp16 matmul inputs    | %-50s |\n", "on (CUDA_R_16F A/B, FP32 C/acc)");
 #else
     printf("| fp16 matmul inputs    | %-50s |\n", "off");
+#endif
+
+#if MATMUL_FORWARD_IMPL == MATMUL_FORWARD_ORIGINAL
+    printf("| matmul_forward        | %-50s |\n", "original");
+#elif MATMUL_FORWARD_IMPL == MATMUL_FORWARD_CUBLAS
+#if MATMUL_FORWARD_USE_SELECTIVE_PRECISION
+    printf("| matmul_forward        | %-50s |\n", "cuBLAS (selective precision)");
+#else
+    printf("| matmul_forward        | %-50s |\n", "cuBLAS");
+#endif
+#else
+#if MATMUL_FORWARD_USE_SELECTIVE_PRECISION
+    printf("| matmul_forward        | %-50s |\n", "cuBLASLt (selective precision)");
+#else
+    printf("| matmul_forward        | %-50s |\n", "cuBLASLt");
+#endif
 #endif
 
     // build the GPT-2 model from a checkpoint
@@ -1975,6 +2162,7 @@ int main(int argc, char *argv[]) {
 #if USE_FP16_MATMUL
     free_fp16_scratch();
 #endif
+    cleanup_cublaslt();
     cublasCheck(cublasDestroy(cublas_handle));
     logger_free(&logger);
 
