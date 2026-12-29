@@ -24,7 +24,39 @@ int check_tensor(float *a, float *b, int n, const char* label) {
     return ok;
 }
 
+// error of the gradients per parameter tensor
+void grad_error_report(const float* a, const float* b, const size_t* sizes, float tol) {
+    const char* names[NUM_PARAMETER_TENSORS] = {"wte", "wpe", "ln1w", "ln1b", "qkvw", "qkvb",
+        "attprojw", "attprojb", "ln2w", "ln2b", "fcw", "fcb", "fcprojw", "fcprojb", "lnfw", "lnfb"};
+    size_t offset = 0;
+    printf("gradient error per tensor (tolerance %.1e):\n", tol);
+    for (int t = 0; t < NUM_PARAMETER_TENSORS; t++) {
+        float max_abs = 0.0f;
+        float max_ref = 0.0f;
+        double sum_err = 0.0;
+        double sum_ref = 0.0;
+        size_t over = 0;
+        for (size_t i = offset; i < offset + sizes[t]; i++) {
+            float err = fabsf(a[i] - b[i]);
+            max_abs = fmaxf(max_abs, err);
+            max_ref = fmaxf(max_ref, fabsf(b[i]));
+            sum_err += err;
+            sum_ref += fabsf(b[i]);
+            if (err > tol) { over++; }
+        }
+        // relative error of the whole tensor, safe when single values are near zero
+        double rel = sum_ref > 0.0 ? sum_err / sum_ref : 0.0;
+        printf("%-8s n=%9zu | max abs err %.2e | max |ref| %.2e | rel err %.2e | over tol %zu\n",
+               names[t], sizes[t], max_abs, max_ref, rel, over);
+        offset += sizes[t];
+    }
+}
+
 int main(int argc, char *argv[]) {
+
+    // optional argument: 0 = fp32 gemms, 1 = bf16 gemm operands
+    if (argc > 1) { use_bf16 = atoi(argv[1]); }
+    printf("use_bf16: %d\n", use_bf16);
 
     // set up the device
     int deviceIdx = 0;
@@ -185,6 +217,7 @@ int main(int argc, char *argv[]) {
             // compare the gradients ona the parameters all at once
             cudaMemcpy(calculated_grads_memory, model.grads_memory, model.num_parameters * sizeof(float), cudaMemcpyDeviceToHost);
             check_tensor(calculated_grads_memory, expected_grads_memory, model.num_parameters, "grads");
+            grad_error_report(calculated_grads_memory, expected_grads_memory, model.param_sizes, 1e-2f);
         }
 
         gpt2_update(&model, 1e-4f, 0.9f, 0.999f, 1e-8f, 0.01f, step+1);
