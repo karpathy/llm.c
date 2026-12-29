@@ -16,6 +16,7 @@ the layernorms are connected to the residuals so we += in layernorm backward.
 #include <math.h>
 #include <time.h>
 #include <assert.h>
+#include <stdint.h>
 #include <float.h>
 #include <string.h>
 #include <unistd.h>
@@ -23,6 +24,7 @@ the layernorms are connected to the residuals so we += in layernorm backward.
 // GPU / CUDA related
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 // our own utilities
@@ -61,6 +63,12 @@ void cublasCheck(cublasStatus_t status, const char *file, int line)
 
 static cublasComputeType_t cublas_compute_type;
 cublasHandle_t cublas_handle;
+
+// 1 = gemm operands in bf16, 0 = fp32/tf32
+int use_bf16 = 1;
+// bf16 copies of the two gemm operands
+__nv_bfloat16* bf16_a = NULL;
+__nv_bfloat16* bf16_b = NULL;
 
 namespace cg = cooperative_groups;
 
@@ -686,6 +694,27 @@ __global__ void __launch_bounds__(16*16, 2) matmul_forward_kernel4(float* out,
     }
 }
 
+// fp32 to bf16, each thread converts 4 elements (see dev/cuda/convert_bf16.cu)
+__global__ void convert_bf16_kernel(__nv_bfloat16* out, const float* inp, int N) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < N) {
+        float4 v = *(const float4*)(inp + i);
+        unsigned int b0 = __bfloat16_as_ushort(__float2bfloat16(v.x));
+        unsigned int b1 = __bfloat16_as_ushort(__float2bfloat16(v.y));
+        unsigned int b2 = __bfloat16_as_ushort(__float2bfloat16(v.z));
+        unsigned int b3 = __bfloat16_as_ushort(__float2bfloat16(v.w));
+        // pack 4 bf16 into 8 bytes, first element in the low bits
+        uint2 packed;
+        packed.x = b0 | (b1 << 16);
+        packed.y = b2 | (b3 << 16);
+        *(uint2*)(out + i) = packed;
+    } else {
+        // last 1 to 3 elements
+        for (int k = i; k < N; k++) {
+            out[k] = __float2bfloat16(inp[k]);
+        }
+    }
+}
 
 // ----------------------------------------------------------------------------
 // kernel launchers
@@ -803,13 +832,40 @@ void gelu_backward(float* dinp, const float* inp, const float* dout, const int N
     cudaCheck(cudaGetLastError());
 }
 
+void convert_to_bf16(__nv_bfloat16* out, const float* inp, int N) {
+    // float4 loads need 16-byte aligned input
+    assert((uintptr_t)inp % 16 == 0);
+    const int block_size = 128;
+    const int grid_size = CEIL_DIV(N, block_size * 4);
+    convert_bf16_kernel<<<grid_size, block_size>>>(out, inp, N);
+    cudaCheck(cudaGetLastError());
+}
+
+// scratch for the two bf16 gemm operands, sized for the largest gemm (the logits)
+void bf16_scratch_alloc(int B, int T, int C, int Vp) {
+    size_t a_size = (size_t)Vp * C;
+    size_t b_size = (size_t)B * T * Vp;
+    cudaCheck(cudaMalloc((void**)&bf16_a, a_size * sizeof(__nv_bfloat16)));
+    cudaCheck(cudaMalloc((void**)&bf16_b, b_size * sizeof(__nv_bfloat16)));
+    printf("allocated %zu MiB for bf16 gemm operands\n", ((a_size + b_size) * sizeof(__nv_bfloat16)) >> 20);
+}
+
 void matmul_backward(float* dinp, float* dweight, float* dbias,
                      float* dout, float* inp, float* weight,
                      int B, int T, int C, int OC) {
     float one = 1.0f;
     float zero = 0.0f;
     // backward to input, uses = in the backward pass (set the gradient)
-    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one, weight, C, dout, OC, &zero, dinp, C));
+    if (use_bf16) {
+        // bf16 operands, fp32 accumulate and output
+        convert_to_bf16(bf16_a, weight, OC * C);
+        convert_to_bf16(bf16_b, dout, B * T * OC);
+        cublasCheck(cublasGemmEx(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one,
+                                 bf16_a, CUDA_R_16BF, C, bf16_b, CUDA_R_16BF, OC, &zero,
+                                 dinp, CUDA_R_32F, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    } else {
+        cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one, weight, C, dout, OC, &zero, dinp, C));
+    }
     // backward to weight, uses += in the backward pass (accumulate the gradient)
     cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B*T, &one, inp, C, dout, OC, &one, dweight, C));
     // backward to bias, if given, does a +=
@@ -1337,6 +1393,9 @@ void gpt2_backward(GPT2 *model) {
             model->num_grad_acts += bw_act_sizes[i];
         }
         printf("allocated %zu MiB for activation gradients\n", (model->num_grad_acts * sizeof(float)) >> 20);
+        if (use_bf16) {
+            bf16_scratch_alloc(model->batch_size, model->seq_len, model->config.channels, model->config.padded_vocab_size);
+        }
         // init gradients of parameters and activations to zero
         gpt2_zero_grad(model);
     }
@@ -1468,6 +1527,8 @@ void gpt2_free(GPT2 *model) {
     cudaCheck(cudaFree(model->inputs));
     cudaCheck(cudaFree(model->targets));
     cudaFreeHost(model->cpu_losses);
+    cudaCheck(cudaFree(bf16_a));
+    cudaCheck(cudaFree(bf16_b));
 }
 
 #ifndef TESTING
