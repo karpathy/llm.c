@@ -64,8 +64,8 @@ void cublasCheck(cublasStatus_t status, const char *file, int line)
 static cublasComputeType_t cublas_compute_type;
 cublasHandle_t cublas_handle;
 
-// 1 = gemm operands in bf16, 0 = fp32/tf32
-int use_bf16 = 1;
+// 1 = gemm operands in bf16, 0 = fp32/tf32 (set with -p in main)
+int use_bf16 = 0;
 // bf16 copies of the two gemm operands
 __nv_bfloat16* bf16_a = NULL;
 __nv_bfloat16* bf16_b = NULL;
@@ -1622,6 +1622,7 @@ void error_usage() {
     fprintf(stderr, "  -m <int>    val_max_steps, up to how many val batches to estimate val loss? (default = 20)\n");
     fprintf(stderr, "  -s <int>    sample_every, how often we inference the model (default = 20)\n");
     fprintf(stderr, "  -g <int>    genT, how many steps of inference we do (default = 64)\n");
+    fprintf(stderr, "  -p <string> precision of the matmuls: fp32, tf32 or bf16 (default = tf32)\n");
     exit(EXIT_FAILURE);
 }
 
@@ -1640,6 +1641,7 @@ int main(int argc, char *argv[]) {
     int val_max_steps = 20; // how many batches max do we eval for validation loss?
     int sample_every = 20; // every how many steps to do inference?
     int genT = 64; // number of steps of inference we will do
+    const char* precision = "tf32"; // fp32, tf32 or bf16
     for (int i = 1; i < argc; i+=2) {
         if (i + 1 >= argc) { error_usage(); } // must have arg after flag
         if (argv[i][0] != '-') { error_usage(); } // must start with dash
@@ -1655,6 +1657,7 @@ int main(int argc, char *argv[]) {
         else if (argv[i][1] == 'm') { val_max_steps = atoi(argv[i+1]); }
         else if (argv[i][1] == 's') { sample_every = atoi(argv[i+1]); }
         else if (argv[i][1] == 'g') { genT = atoi(argv[i+1]); }
+        else if (argv[i][1] == 'p') { precision = argv[i+1]; }
         else { error_usage(); }
     }
     printf("+-----------------------+----------------------------------------------------+\n");
@@ -1681,11 +1684,21 @@ int main(int argc, char *argv[]) {
     cublasCheck(cublasCreate(&cublas_handle));
     // TF32 precision is equivalent to torch.set_float32_matmul_precision('high')
     int enable_tf32 = deviceProp.major >= 8 ? 1 : 0;
+    // fp32 turns tf32 off, bf16 keeps tf32 for the gemms that are not bf16 yet
+    if (strcmp(precision, "fp32") == 0) {
+        enable_tf32 = 0;
+    } else if (strcmp(precision, "bf16") == 0) {
+        use_bf16 = 1;
+    } else if (strcmp(precision, "tf32") != 0) {
+        error_usage();
+    }
     cublas_compute_type = enable_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
     cublasMath_t cublas_math_mode = enable_tf32 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
     cublasCheck(cublasSetMathMode(cublas_handle, cublas_math_mode));
     printf("| device                | %-50s |\n", deviceProp.name);
+    printf("| precision             | %-50s |\n", precision);
     printf("| TF32                  | %-50s |\n", enable_tf32 ? "enabled" : "disabled");
+    printf("| BF16 gemm operands    | %-50s |\n", use_bf16 ? "enabled" : "disabled");
     printf("+-----------------------+----------------------------------------------------+\n");
 
     // build the GPT-2 model from a checkpoint
