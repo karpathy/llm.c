@@ -855,19 +855,26 @@ void matmul_backward(float* dinp, float* dweight, float* dbias,
                      int B, int T, int C, int OC) {
     float one = 1.0f;
     float zero = 0.0f;
-    // backward to input, uses = in the backward pass (set the gradient)
     if (use_bf16) {
         // bf16 operands, fp32 accumulate and output
         convert_to_bf16(bf16_a, weight, OC * C);
         convert_to_bf16(bf16_b, dout, B * T * OC);
+        // backward to input, uses = (set the gradient)
         cublasCheck(cublasGemmEx(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one,
                                  bf16_a, CUDA_R_16BF, C, bf16_b, CUDA_R_16BF, OC, &zero,
                                  dinp, CUDA_R_32F, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        // dout is still in bf16_b, the weight in bf16_a is no longer needed
+        convert_to_bf16(bf16_a, inp, B * T * C);
+        // backward to weight, uses += so the output stays fp32
+        cublasCheck(cublasGemmEx(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B*T, &one,
+                                 bf16_a, CUDA_R_16BF, C, bf16_b, CUDA_R_16BF, OC, &one,
+                                 dweight, CUDA_R_32F, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
     } else {
+        // backward to input, uses = in the backward pass (set the gradient)
         cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_N, C, B*T, OC, &one, weight, C, dout, OC, &zero, dinp, C));
+        // backward to weight, uses += in the backward pass (accumulate the gradient)
+        cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B*T, &one, inp, C, dout, OC, &one, dweight, C));
     }
-    // backward to weight, uses += in the backward pass (accumulate the gradient)
-    cublasCheck(cublasSgemm(cublas_handle, CUBLAS_OP_N, CUBLAS_OP_T, C, OC, B*T, &one, inp, C, dout, OC, &one, dweight, C));
     // backward to bias, if given, does a +=
     if (dbias != NULL) {
         const int block_size = 1024;
