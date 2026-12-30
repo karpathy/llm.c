@@ -52,6 +52,28 @@ void grad_error_report(const float* a, const float* b, const size_t* sizes, floa
     }
 }
 
+// error of all the logits, skipping the padded columns
+void logits_error_report(const float* calc, const float* ref, int BT, int V, int Vp, float tol) {
+    float max_abs = 0.0f;
+    float max_ref = 0.0f;
+    double sum_err = 0.0;
+    double sum_ref = 0.0;
+    size_t over = 0;
+    for (int bt = 0; bt < BT; bt++) {
+        for (int v = 0; v < V; v++) {
+            float err = fabsf(calc[bt * Vp + v] - ref[bt * V + v]);
+            max_abs = fmaxf(max_abs, err);
+            max_ref = fmaxf(max_ref, fabsf(ref[bt * V + v]));
+            sum_err += err;
+            sum_ref += fabsf(ref[bt * V + v]);
+            if (err > tol) { over++; }
+        }
+    }
+    double rel = sum_ref > 0.0 ? sum_err / sum_ref : 0.0;
+    printf("logits n=%d | max abs err %.2e | max |ref| %.2e | rel err %.2e | over tol %zu\n",
+           BT * V, max_abs, max_ref, rel, over);
+}
+
 int main(int argc, char *argv[]) {
 
     // optional argument: 0 = fp32 gemms, 1 = bf16 gemm operands
@@ -156,6 +178,7 @@ int main(int argc, char *argv[]) {
     allok = allok && logits_ok;
     if(!logits_ok) { printf("NOT "); }
     printf("OK (LOGITS)\n");
+    logits_error_report(logits_cpu, expected_logits, B * T, V, Vp, 1e-2f);
 
     // let's do 10 training iterations, following the pytorch code
     float losses[10];

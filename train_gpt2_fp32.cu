@@ -716,6 +716,16 @@ __global__ void convert_bf16_kernel(__nv_bfloat16* out, const float* inp, int N)
     }
 }
 
+// out (N = rows * OC) += bias (OC), each thread adds 4 elements of one row
+__global__ void add_bias_kernel(float* out, const float* bias, int N, int OC) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i < N) {
+        float4 o = *(float4*)(out + i);
+        float4 b = *(const float4*)(bias + i % OC);
+        *(float4*)(out + i) = add_float4(o, b);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // kernel launchers
 
@@ -750,12 +760,61 @@ void layernorm_forward(float* out, float* mean, float* rstd,
     cudaCheck(cudaGetLastError());
 }
 
+void convert_to_bf16(__nv_bfloat16* out, const float* inp, int N) {
+    // float4 loads need 16-byte aligned input
+    assert((uintptr_t)inp % 16 == 0);
+    const int block_size = 128;
+    const int grid_size = CEIL_DIV(N, block_size * 4);
+    convert_bf16_kernel<<<grid_size, block_size>>>(out, inp, N);
+    cudaCheck(cudaGetLastError());
+}
+
+// scratch for the two bf16 gemm operands, sized for the largest gemm (the logits)
+void bf16_scratch_alloc(int B, int T, int C, int Vp) {
+    size_t a_size = (size_t)Vp * C;
+    size_t b_size = (size_t)B * T * Vp;
+    cudaCheck(cudaMalloc((void**)&bf16_a, a_size * sizeof(__nv_bfloat16)));
+    cudaCheck(cudaMalloc((void**)&bf16_b, b_size * sizeof(__nv_bfloat16)));
+    printf("allocated %zu MiB for bf16 gemm operands\n", ((a_size + b_size) * sizeof(__nv_bfloat16)) >> 20);
+}
+
+void add_bias(float* out, const float* bias, int N, int OC) {
+    // float4 needs OC % 4 == 0 and 16-byte aligned pointers
+    assert(OC % 4 == 0);
+    assert((uintptr_t)out % 16 == 0 && (uintptr_t)bias % 16 == 0);
+    const int block_size = 128;
+    const int grid_size = CEIL_DIV(N, block_size * 4);
+    add_bias_kernel<<<grid_size, block_size>>>(out, bias, N, OC);
+    cudaCheck(cudaGetLastError());
+}
+
+// out = inp * weight^T + bias, bf16 operands, fp32 accumulate and output
+void matmul_forward_bf16(float* out,
+                         const float* inp, const float* weight, const float* bias,
+                         int B, int T, int C, int OC) {
+    float one = 1.0f;
+    float zero = 0.0f;
+    convert_to_bf16(bf16_a, weight, OC * C);
+    convert_to_bf16(bf16_b, inp, B * T * C);
+    // cublas is column major, so this computes out^T (OC, B*T) = weight (OC, C) * inp^T (C, B*T)
+    cublasCheck(cublasGemmEx(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N, OC, B*T, C, &one,
+                             bf16_a, CUDA_R_16BF, C, bf16_b, CUDA_R_16BF, C, &zero,
+                             out, CUDA_R_32F, OC, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    if (bias != NULL) {
+        add_bias(out, bias, B * T * OC, OC);
+    }
+}
+
 // kernel 1 is the most naive matmul kernel
 void matmul_forward(float* out,
                     const float* inp, const float* weight, const float* bias,
                     int B, int T, int C, int OC) {
     // out is (B,T,OC). OC is short for "output channels", e.g. OC = 4 * C
     // inp is (B,T,C), weight is (OC, C), bias is (OC)
+    if (use_bf16) {
+        matmul_forward_bf16(out, inp, weight, bias, B, T, C, OC);
+        return;
+    }
     int sqrt_block_size = 16;
 
     dim3 gridDim(CEIL_DIV(B * T, 8*sqrt_block_size), CEIL_DIV(OC, 8*sqrt_block_size));
@@ -830,24 +889,6 @@ void gelu_backward(float* dinp, const float* inp, const float* dout, const int N
     const int grid_size = CEIL_DIV(N, block_size);
     gelu_backward_kernel<<<grid_size, block_size>>>(dinp, inp, dout, N);
     cudaCheck(cudaGetLastError());
-}
-
-void convert_to_bf16(__nv_bfloat16* out, const float* inp, int N) {
-    // float4 loads need 16-byte aligned input
-    assert((uintptr_t)inp % 16 == 0);
-    const int block_size = 128;
-    const int grid_size = CEIL_DIV(N, block_size * 4);
-    convert_bf16_kernel<<<grid_size, block_size>>>(out, inp, N);
-    cudaCheck(cudaGetLastError());
-}
-
-// scratch for the two bf16 gemm operands, sized for the largest gemm (the logits)
-void bf16_scratch_alloc(int B, int T, int C, int Vp) {
-    size_t a_size = (size_t)Vp * C;
-    size_t b_size = (size_t)B * T * Vp;
-    cudaCheck(cudaMalloc((void**)&bf16_a, a_size * sizeof(__nv_bfloat16)));
-    cudaCheck(cudaMalloc((void**)&bf16_b, b_size * sizeof(__nv_bfloat16)));
-    printf("allocated %zu MiB for bf16 gemm operands\n", ((a_size + b_size) * sizeof(__nv_bfloat16)) >> 20);
 }
 
 void matmul_backward(float* dinp, float* dweight, float* dbias,
@@ -1270,6 +1311,10 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
         model->num_activations = num_activations;
         model->acts_memory = malloc_and_point_activations(&model->acts, model->act_sizes);
         printf("allocated %zu MiB for activations\n", (num_activations * sizeof(float)) >> 20); // >> 20 is /(1024*1024)
+        // the forward runs first, so the bf16 operands are allocated here
+        if (use_bf16) {
+            bf16_scratch_alloc(B, T, model->config.channels, model->config.padded_vocab_size);
+        }
         // also create memory for caching inputs and targets
         cudaCheck(cudaMalloc((void**)&model->inputs, B * T * sizeof(int)));
         cudaCheck(cudaMalloc((void**)&model->targets, B * T * sizeof(int)));
@@ -1400,9 +1445,6 @@ void gpt2_backward(GPT2 *model) {
             model->num_grad_acts += bw_act_sizes[i];
         }
         printf("allocated %zu MiB for activation gradients\n", (model->num_grad_acts * sizeof(float)) >> 20);
-        if (use_bf16) {
-            bf16_scratch_alloc(model->batch_size, model->seq_len, model->config.channels, model->config.padded_vocab_size);
-        }
         // init gradients of parameters and activations to zero
         gpt2_zero_grad(model);
     }
