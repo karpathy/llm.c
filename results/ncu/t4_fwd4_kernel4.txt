@@ -1,0 +1,243 @@
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 1529 (/home/jovyan/llm.c/train_gpt2fp32cu)
+==PROF== Profiling "matmul_forward_kernel4": 0%
+==WARNING== Backing up device memory in system memory. Kernel replay might be slow. Consider using "--replay-mode application" to avoid memory save-and-restore.
+....50%....100% - 10 passes
+==PROF== Profiling "matmul_forward_kernel4": 0%....50%....100% - 10 passes
+==PROF== Profiling "matmul_forward_kernel4": 0%....50%....100% - 10 passes
+==PROF== Profiling "matmul_forward_kernel4": 0%....50%....100% - 10 passes
++-----------------------+----------------------------------------------------+
+| Parameter             | Value                                              |
++-----------------------+----------------------------------------------------+
+| train data pattern    | dev/data/tinyshakespeare/tiny_shakespeare_train.bin |
+| val data pattern      | dev/data/tinyshakespeare/tiny_shakespeare_val.bin  |
+| output log file       | NULL                                               |
+| batch size B          | 4                                                  |
+| sequence length T     | 1024                                               |
+| learning rate         | 0.000300                                           |
+| val_loss_every        | 1000                                               |
+| val_max_steps         | 1                                                  |
+| sample_every          | 1000                                               |
+| genT                  | 1                                                  |
++-----------------------+----------------------------------------------------+
+| device                | NVIDIA H100 80GB HBM3 MIG 1g.10gb                  |
+| precision             | tf32                                               |
+| TF32                  | enabled                                            |
+| BF16 gemm operands    | disabled                                           |
++-----------------------+----------------------------------------------------+
+| max_sequence_length T | 1024                                               |
+| vocab_size V          | 50257                                              |
+| padded_vocab_size Vp  | 50304                                              |
+| num_layers L          | 12                                                 |
+| num_heads NH          | 12                                                 |
+| channels C            | 768                                                |
+| num_parameters        | 124475904                                          |
++-----------------------+----------------------------------------------------+
+| train_num_batches     | 74                                                 |
+| val_num_batches       | 1                                                  |
++-----------------------+----------------------------------------------------+
+allocated 474 MiB for model parameters
+allocated 5706 MiB for activations
+val loss 4.579106
+allocated 474 MiB for parameter gradients
+allocated 252 MiB for activation gradients
+allocated 474 MiB for AdamW optimizer state m
+allocated 474 MiB for AdamW optimizer state v
+step    1/74: train loss 4.287283 (7727.788260 ms, 530 tok/s)
+step    2/74: train loss 4.725714 (394.610799 ms, 10379 tok/s)
+step    3/74: train loss 4.393311 (394.458039 ms, 10383 tok/s)
+step    4/74: train loss 3.628648 (393.968130 ms, 10396 tok/s)
+step    5/74: train loss 3.717186 (394.054287 ms, 10394 tok/s)
+step    6/74: train loss 4.013187 (394.336190 ms, 10387 tok/s)
+step    7/74: train loss 4.111390 (393.671304 ms, 10404 tok/s)
+step    8/74: train loss 3.623667 (394.350417 ms, 10386 tok/s)
+step    9/74: train loss 3.965482 (393.931319 ms, 10397 tok/s)
+step   10/74: train loss 3.581476 (394.199912 ms, 10390 tok/s)
+step   11/74: train loss 4.029028 (394.562647 ms, 10381 tok/s)
+step   12/74: train loss 3.813937 (394.084533 ms, 10393 tok/s)
+step   13/74: train loss 4.029549 (394.370547 ms, 10386 tok/s)
+step   14/74: train loss 3.885437 (394.356050 ms, 10386 tok/s)
+step   15/74: train loss 3.712131 (394.172447 ms, 10391 tok/s)
+step   16/74: train loss 3.553757 (393.995229 ms, 10396 tok/s)
+step   17/74: train loss 3.988126 (394.013571 ms, 10395 tok/s)
+step   18/74: train loss 3.809599 (394.326553 ms, 10387 tok/s)
+step   19/74: train loss 3.534127 (394.046917 ms, 10394 tok/s)
+step   20/74: train loss 3.678000 (394.508420 ms, 10382 tok/s)
+step   21/74: train loss 3.609041 (394.181705 ms, 10391 tok/s)
+step   22/74: train loss 3.611286 (393.811005 ms, 10400 tok/s)
+step   23/74: train loss 3.147152 (394.320915 ms, 10387 tok/s)
+step   24/74: train loss 3.344299 (393.661968 ms, 10404 tok/s)
+step   25/74: train loss 3.707159 (394.102975 ms, 10393 tok/s)
+step   26/74: train loss 3.539401 (394.227858 ms, 10389 tok/s)
+step   27/74: train loss 3.844282 (394.222479 ms, 10390 tok/s)
+step   28/74: train loss 3.445898 (394.563088 ms, 10381 tok/s)
+step   29/74: train loss 3.317809 (394.475432 ms, 10383 tok/s)
+step   30/74: train loss 3.279984 (393.746185 ms, 10402 tok/s)
+step   31/74: train loss 3.154572 (394.268625 ms, 10388 tok/s)
+step   32/74: train loss 3.444494 (394.161719 ms, 10391 tok/s)
+step   33/74: train loss 3.566194 (394.266112 ms, 10388 tok/s)
+step   34/74: train loss 3.485998 (393.944517 ms, 10397 tok/s)
+step   35/74: train loss 3.722548 (394.453140 ms, 10383 tok/s)
+step   36/74: train loss 3.380088 (394.063100 ms, 10394 tok/s)
+step   37/74: train loss 3.199840 (394.683360 ms, 10377 tok/s)
+step   38/74: train loss 3.181608 (394.027509 ms, 10395 tok/s)
+step   39/74: train loss 3.601118 (394.001607 ms, 10395 tok/s)
+step   40/74: train loss 3.082839 (393.753941 ms, 10402 tok/s)
+step   41/74: train loss 3.830382 (394.230510 ms, 10389 tok/s)
+step   42/74: train loss 3.362470 (393.962044 ms, 10396 tok/s)
+step   43/74: train loss 3.355141 (394.283002 ms, 10388 tok/s)
+step   44/74: train loss 3.417554 (394.181150 ms, 10391 tok/s)
+step   45/74: train loss 3.607474 (394.556816 ms, 10381 tok/s)
+step   46/74: train loss 3.129938 (394.451473 ms, 10384 tok/s)
+step   47/74: train loss 3.464388 (393.817571 ms, 10400 tok/s)
+step   48/74: train loss 3.974160 (394.264933 ms, 10388 tok/s)
+step   49/74: train loss 3.224484 (394.215303 ms, 10390 tok/s)
+step   50/74: train loss 3.418301 (394.153567 ms, 10391 tok/s)
+step   51/74: train loss 3.760453 (394.030458 ms, 10395 tok/s)
+step   52/74: train loss 3.770080 (394.315732 ms, 10387 tok/s)
+step   53/74: train loss 3.410875 (394.132659 ms, 10392 tok/s)
+step   54/74: train loss 3.390000 (394.474405 ms, 10383 tok/s)
+step   55/74: train loss 3.273531 (394.258900 ms, 10389 tok/s)
+step   56/74: train loss 3.260371 (393.314566 ms, 10414 tok/s)
+step   57/74: train loss 3.027601 (394.354088 ms, 10386 tok/s)
+step   58/74: train loss 3.478800 (393.922628 ms, 10397 tok/s)
+step   59/74: train loss 3.271161 (394.010355 ms, 10395 tok/s)
+step   60/74: train loss 3.496073 (394.246715 ms, 10389 tok/s)
+step   61/74: train loss 3.213662 (393.849562 ms, 10399 tok/s)
+step   62/74: train loss 3.451172 (394.633255 ms, 10379 tok/s)
+step   63/74: train loss 3.370438 (394.008575 ms, 10395 tok/s)
+step   64/74: train loss 3.408559 (394.338313 ms, 10387 tok/s)
+step   65/74: train loss 3.579958 (394.246150 ms, 10389 tok/s)
+step   66/74: train loss 3.030170 (394.291558 ms, 10388 tok/s)
+step   67/74: train loss 3.296385 (394.153152 ms, 10391 tok/s)
+step   68/74: train loss 3.676181 (394.156708 ms, 10391 tok/s)
+step   69/74: train loss 3.297489 (394.087638 ms, 10393 tok/s)
+step   70/74: train loss 3.647111 (393.964093 ms, 10396 tok/s)
+step   71/74: train loss 3.567229 (394.354285 ms, 10386 tok/s)
+step   72/74: train loss 3.733388 (394.165743 ms, 10391 tok/s)
+step   73/74: train loss 3.824567 (393.844733 ms, 10400 tok/s)
+step   74/74: train loss 3.381658 (394.272874 ms, 10388 tok/s)
+val loss 3.596884
+generating:
+---
+
+---
+total average iteration time: 493.274140 ms
+==PROF== Disconnected from process 1529
+[1529] train_gpt2fp32cu@127.0.0.1
+  matmul_forward_kernel4(float *, const float *, const float *, const float *, int, int) (32, 18, 1)x(16, 16, 1), Context 1, Stream 7, Device 0, CC 9.0
+    Warning: Data collection happened without fixed GPU frequencies. Profiling results may be inconsistent.
+    Section: Command line profiler metrics
+    --------------------- ----------- ------------
+    Metric Name           Metric Unit Metric Value
+    --------------------- ----------- ------------
+    dram__bytes_read.sum        Mbyte       233.79
+    dram__bytes_write.sum       Mbyte        36.27
+    --------------------- ----------- ------------
+
+    Section: GPU Speed Of Light Throughput
+    ----------------------- ----------- ------------
+    Metric Name             Metric Unit Metric Value
+    ----------------------- ----------- ------------
+    DRAM Frequency                  Ghz         2.62
+    SM Frequency                    Ghz         1.99
+    Elapsed Cycles                cycle      6315082
+    Memory Throughput                 %        65.54
+    DRAM Throughput                   %        31.24
+    Duration                         ms         3.17
+    L1/TEX Cache Throughput           %        65.87
+    L2 Cache Throughput               %        13.53
+    SM Active Cycles              cycle   6283547.56
+    Compute (SM) Throughput           %        64.95
+    ----------------------- ----------- ------------
+
+    INF   Compute and Memory are well-balanced: To reduce runtime, both computation and memory traffic must be reduced. 
+          Check both the Compute Workload Analysis and Memory Workload Analysis sections.                               
+
+  matmul_forward_kernel4(float *, const float *, const float *, const float *, int, int) (32, 6, 1)x(16, 16, 1), Context 1, Stream 7, Device 0, CC 9.0
+    Warning: Data collection happened without fixed GPU frequencies. Profiling results may be inconsistent.
+    Section: Command line profiler metrics
+    --------------------- ----------- ------------
+    Metric Name           Metric Unit Metric Value
+    --------------------- ----------- ------------
+    dram__bytes_read.sum        Mbyte        77.89
+    dram__bytes_write.sum       Mbyte        10.96
+    --------------------- ----------- ------------
+
+    Section: GPU Speed Of Light Throughput
+    ----------------------- ----------- ------------
+    Metric Name             Metric Unit Metric Value
+    ----------------------- ----------- ------------
+    DRAM Frequency                  Ghz         2.62
+    SM Frequency                    Ghz         1.99
+    Elapsed Cycles                cycle      2117861
+    Memory Throughput                 %        65.13
+    DRAM Throughput                   %        30.65
+    Duration                         ms         1.06
+    L1/TEX Cache Throughput           %        65.64
+    L2 Cache Throughput               %        13.44
+    SM Active Cycles              cycle   2101431.19
+    Compute (SM) Throughput           %        64.55
+    ----------------------- ----------- ------------
+
+    INF   Compute and Memory are well-balanced: To reduce runtime, both computation and memory traffic must be reduced. 
+          Check both the Compute Workload Analysis and Memory Workload Analysis sections.                               
+
+  matmul_forward_kernel4(float *, const float *, const float *, const float *, int, int) (32, 24, 1)x(16, 16, 1), Context 1, Stream 7, Device 0, CC 9.0
+    Warning: Data collection happened without fixed GPU frequencies. Profiling results may be inconsistent.
+    Section: Command line profiler metrics
+    --------------------- ----------- ------------
+    Metric Name           Metric Unit Metric Value
+    --------------------- ----------- ------------
+    dram__bytes_read.sum        Mbyte       312.17
+    dram__bytes_write.sum       Mbyte        48.93
+    --------------------- ----------- ------------
+
+    Section: GPU Speed Of Light Throughput
+    ----------------------- ----------- ------------
+    Metric Name             Metric Unit Metric Value
+    ----------------------- ----------- ------------
+    DRAM Frequency                  Ghz         2.62
+    SM Frequency                    Ghz         1.99
+    Elapsed Cycles                cycle      8415652
+    Memory Throughput                 %        65.58
+    DRAM Throughput                   %        31.35
+    Duration                         ms         4.22
+    L1/TEX Cache Throughput           %        65.79
+    L2 Cache Throughput               %        13.56
+    SM Active Cycles              cycle   8388015.94
+    Compute (SM) Throughput           %        64.98
+    ----------------------- ----------- ------------
+
+    INF   Compute and Memory are well-balanced: To reduce runtime, both computation and memory traffic must be reduced. 
+          Check both the Compute Workload Analysis and Memory Workload Analysis sections.                               
+
+  matmul_forward_kernel4(float *, const float *, const float *, const float *, int, int) (32, 6, 1)x(16, 16, 1), Context 1, Stream 7, Device 0, CC 9.0
+    Warning: Data collection happened without fixed GPU frequencies. Profiling results may be inconsistent.
+    Section: Command line profiler metrics
+    --------------------- ----------- ------------
+    Metric Name           Metric Unit Metric Value
+    --------------------- ----------- ------------
+    dram__bytes_read.sum        Mbyte       317.71
+    dram__bytes_write.sum       Mbyte        11.94
+    --------------------- ----------- ------------
+
+    Section: GPU Speed Of Light Throughput
+    ----------------------- ----------- ------------
+    Metric Name             Metric Unit Metric Value
+    ----------------------- ----------- ------------
+    DRAM Frequency                  Ghz         2.62
+    SM Frequency                    Ghz         1.99
+    Elapsed Cycles                cycle      8192363
+    Memory Throughput                 %        65.49
+    DRAM Throughput                   %        29.39
+    Duration                         ms         4.11
+    L1/TEX Cache Throughput           %        65.69
+    L2 Cache Throughput               %        14.18
+    SM Active Cycles              cycle   8167856.06
+    Compute (SM) Throughput           %        66.57
+    ----------------------- ----------- ------------
+
+    INF   Compute and Memory are well-balanced: To reduce runtime, both computation and memory traffic must be reduced. 
+          Check both the Compute Workload Analysis and Memory Workload Analysis sections.                               
+

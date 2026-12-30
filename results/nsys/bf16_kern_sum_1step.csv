@@ -1,0 +1,28 @@
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+11.3,20439764,245,83427.6,47136.0,9760,3161676,211501.4,"convert_bf16_kernel(__nv_bfloat16 *, const float *, int)"
+8.4,15192226,24,633009.4,633676.0,627388,637436,2680.8,sm90_xmma_gemm_f32f32_tf32f32_f32_nn_n_tilesize64x64x32_warpgroupsize1x1x1_execute_segment_k_off_kernel__5x_cublas
+8.4,15150081,24,631253.4,631612.0,625884,636188,2779.4,sm90_xmma_gemm_f32f32_tf32f32_f32_tn_n_tilesize64x256x32_warpgroupsize1x1x1_execute_segment_k_off_kernel__5x_cublas
+7.8,14212872,24,592203.0,592220.5,585597,598717,4797.6,void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x256_16x4_nt_align4>(T1::Params)
+7.2,13057805,49,266485.8,243295.0,60800,4184934,576506.2,nvjet_tss_192x192_64x3_2x4_v_badd_coopB_NTN
+5.8,10472381,12,872698.4,872603.0,872186,873595,443.6,"softmax_autoregressive_backward_kernel(float *, const float *, const float *, int, int, int, float)"
+5.4,9766722,1,9766722.0,9766722.0,9766722,9766722,0.0,"adamw_kernel2(float *, float *, float *, float *, long, float, float, float, float, float, float, float)"
+5.2,9388357,37,253739.4,192031.0,72959,3196204,502493.6,nvjet_tss_256x128_64x4_1x4_h_bz_coopA_NNT
+3.9,6981789,48,145453.9,131134.5,61887,258111,84478.5,"add_bias_kernel(float *, const float *, int, int)"
+3.8,6846675,12,570556.3,570620.5,568284,572412,1070.7,"softmax_forward_kernel5(float *, float, const float *, int, int)"
+3.6,6510327,1,6510327.0,6510327.0,6510327,6510327,0.0,"fused_classifier_kernel3(float *, float *, float *, const float *, const int *, int, int, int, int)"
+3.6,6509975,36,180832.6,214126.5,72031,257406,78730.5,nvjet_tss_256x128_64x4_1x4_h_bz_coopA_TNT
+3.5,6263481,12,521956.8,522333.0,517725,523261,1479.7,"gelu_backward_kernel(float *, const float *, const float *, int)"
+3.1,5591327,48,116486.0,112559.5,58720,182559,57327.5,"matmul_backward_bias_kernel4(float *, const float *, int, int, int)"
+2.9,5224574,25,208983.0,208799.0,205823,214207,1537.6,"layernorm_backward_kernel2(float *, float *, float *, const float *, const float *, const float *, const float *, const float *, int, int, int)"
+2.7,4824578,1,4824578.0,4824578.0,4824578,4824578,0.0,nvjet_tss_320x128_64x3_2x4_h_bz_coopB_TNT
+2.4,4346371,12,362197.6,362269.5,361342,363165,645.3,"gelu_forward_kernel(float *, const float *, int)"
+2.0,3686218,12,307184.8,307182.0,304894,309119,1280.0,nvjet_tss_192x192_64x3_4x2_h_bz_coopB_NNN
+1.9,3416874,12,284739.5,284622.0,282238,286654,1387.2,nvjet_tss_192x192_64x4_4x2_h_bz_coopB_TNN
+1.6,2982063,12,248505.3,248174.5,247423,249791,771.0,"permute_kernel(float *, float *, float *, const float *, int, int, int, int)"
+1.5,2805069,12,233755.8,233455.0,232990,234846,693.7,"permute_kernel_backward(float *, const float *, const float *, const float *, int, int, int, int)"
+1.5,2690121,24,112088.4,112095.5,111487,112607,308.0,"residual_forward_kernel(float *, float *, float *, int)"
+1.1,1971673,25,78866.9,78880.0,76672,80768,1086.9,"layernorm_forward_kernel3(float *, float *, float *, const float *, const float *, const float *, int, int)"
+0.8,1399318,12,116609.8,116511.5,116352,116927,206.5,"unpermute_kernel_backward(float *, const float *, int, int, int, int)"
+0.7,1307415,12,108951.3,108863.5,108799,109600,234.2,"unpermute_kernel(float *, float *, int, int, int, int)"
+0.1,157919,1,157919.0,157919.0,157919,157919,0.0,"encoder_backward_kernel(float *, float *, const float *, const int *, int, int, int)"
+0.0,80064,1,80064.0,80064.0,80064,80064,0.0,"encoder_forward_kernel3(float4 *, const int *, const float4 *, const float4 *, int, int, int)"

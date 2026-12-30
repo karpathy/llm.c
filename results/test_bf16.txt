@@ -1,0 +1,64 @@
+matmul_forward impl: cublas, precision: bf16, tolerance: relative, k * u
+[System]
+Device 0: NVIDIA H100 80GB HBM3 MIG 1g.10gb
+enable_tf32: 0
+[State]
+batch_size: 4
+seq_len: 64
+allocated 221 MiB for activations
+allocated 98 MiB for bf16 gemm operands
+-43.431618, -43.870869
+-39.836346, -40.269566
+-43.065910, -43.541084
+-42.828045, -43.316586
+-43.529541, -44.030754
+-44.318398, -44.827171
+-41.227425, -41.689781
+-41.270760, -41.782990
+-42.541393, -42.959332
+-42.394997, -42.898964
+logits n=12865792 | max abs err 1.82e+00 | max |ref| 3.33e+02 | rel err 2.35e-03 | over tol 12526558 |    0.6 u (limit   2.0 u) OK
+OK (LOGITS)
+allocated 474 MiB for parameter gradients
+allocated 4 MiB for activation gradients
+LOSS OK: 5.237924 5.270009 (1.6 u)
+gradient error per tensor (tolerance 1.0e-02):
+wte      n= 38633472 | max abs err 5.53e-01 | max |ref| 1.01e+01 | rel err 5.51e-02 | over tol 359 |   14.1 u (limit  32.0 u) OK
+wpe      n=   786432 | max abs err 3.32e-03 | max |ref| 4.25e-02 | rel err 5.95e-02 | over tol 0 |   15.2 u (limit  32.0 u) OK
+ln1w     n=     9216 | max abs err 8.85e-02 | max |ref| 1.34e+00 | rel err 6.11e-02 | over tol 39 |   15.7 u (limit  32.0 u) OK
+ln1b     n=     9216 | max abs err 2.98e-02 | max |ref| 1.62e-01 | rel err 5.09e-02 | over tol 9 |   13.0 u (limit  32.0 u) OK
+qkvw     n= 21233664 | max abs err 1.59e-02 | max |ref| 2.43e-01 | rel err 5.28e-02 | over tol 7 |   13.5 u (limit  32.0 u) OK
+qkvb     n=    27648 | max abs err 2.77e-02 | max |ref| 1.25e-01 | rel err 5.63e-02 | over tol 11 |   14.4 u (limit  32.0 u) OK
+attprojw n=  7077888 | max abs err 1.26e-02 | max |ref| 9.02e-02 | rel err 5.43e-02 | over tol 1 |   13.9 u (limit  32.0 u) OK
+attprojb n=     9216 | max abs err 8.07e-03 | max |ref| 7.14e-02 | rel err 5.84e-02 | over tol 0 |   14.9 u (limit  32.0 u) OK
+ln2w     n=     9216 | max abs err 5.15e-02 | max |ref| 1.23e+00 | rel err 4.93e-02 | over tol 47 |   12.6 u (limit  32.0 u) OK
+ln2b     n=     9216 | max abs err 1.16e-02 | max |ref| 1.77e-01 | rel err 4.93e-02 | over tol 1 |   12.6 u (limit  32.0 u) OK
+fcw      n= 28311552 | max abs err 1.03e-02 | max |ref| 1.67e-01 | rel err 4.77e-02 | over tol 1 |   12.2 u (limit  32.0 u) OK
+fcb      n=    36864 | max abs err 7.46e-03 | max |ref| 8.32e-02 | rel err 4.70e-02 | over tol 0 |   12.0 u (limit  32.0 u) OK
+fcprojw  n= 28311552 | max abs err 7.77e-03 | max |ref| 9.08e-02 | rel err 5.14e-02 | over tol 0 |   13.1 u (limit  32.0 u) OK
+fcprojb  n=     9216 | max abs err 2.10e-03 | max |ref| 3.12e-02 | rel err 5.09e-02 | over tol 0 |   13.0 u (limit  32.0 u) OK
+lnfw     n=      768 | max abs err 1.01e-01 | max |ref| 1.30e-01 | rel err 3.40e-01 | over tol 8 |   87.0 u (limit 176.0 u) OK
+lnfb     n=      768 | max abs err 1.55e-02 | max |ref| 1.26e-01 | rel err 9.11e-02 | over tol 7 |   23.3 u (limit 176.0 u) OK
+allocated 474 MiB for AdamW optimizer state m
+allocated 474 MiB for AdamW optimizer state v
+step 0: loss 5.237924 (took 31.140169 ms)
+step 1: loss 3.886091 (took 19.245114 ms)
+step 2: loss 3.231376 (took 27.631519 ms)
+step 3: loss 2.686449 (took 27.801790 ms)
+step 4: loss 2.234668 (took 27.805678 ms)
+step 5: loss 1.794468 (took 27.824688 ms)
+step 6: loss 1.361590 (took 27.793097 ms)
+step 7: loss 0.967458 (took 27.812658 ms)
+step 8: loss 0.609159 (took 27.830381 ms)
+step 9: loss 0.372553 (took 27.789214 ms)
+loss ok at step 0: 5.237924 5.270007 (1.6 u)
+loss ok at step 1: 3.886091 4.059707 (10.9 u)
+loss ok at step 2: 3.231376 3.375123 (10.9 u)
+loss ok at step 3: 2.686449 2.800783 (10.5 u)
+loss ok at step 4: 2.234668 2.315382 (8.9 u)
+loss ok at step 5: 1.794468 1.849029 (7.6 u)
+loss ok at step 6: 1.361590 1.394656 (6.1 u)
+loss ok at step 7: 0.967458 0.999147 (8.1 u)
+loss ok at step 8: 0.609159 0.624080 (6.1 u)
+loss ok at step 9: 0.372553 0.376511 (2.7 u)
+overall okay: 1
