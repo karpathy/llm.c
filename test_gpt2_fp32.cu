@@ -1,13 +1,17 @@
 #define TESTING
 #include "train_gpt2_fp32.cu"
 
+// Group 13: allowed absolute error vs the PyTorch reference. 1e-2 is llm.c's original value.
+// BF16 will need a larger value: to be decided by Pol (T4) from measured errors.
+static float g13_tol = 1e-2f;
+
 // poor man's tensor checker
 int check_tensor(float *a, float *b, int n, const char* label) {
     int print_upto = 5;
     int ok = 1;
     printf("%s\n", label);
     for (int i = 0; i < n; i++) {
-        if (fabsf(a[i] - b[i]) <= 1e-2) {
+        if (fabsf(a[i] - b[i]) <= g13_tol) {
             if (i < print_upto) { printf("OK "); }
         } else {
             if (i < print_upto) { printf("NOT OK "); }
@@ -25,6 +29,16 @@ int check_tensor(float *a, float *b, int n, const char* label) {
 }
 
 int main(int argc, char *argv[]) {
+
+    // Group 13: same -k / -p options as the trainer, so every version can be tested
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (strcmp(argv[i], "-k") == 0) { matmul_fwd_impl = atoi(argv[i+1]); }
+        else if (strcmp(argv[i], "-p") == 0) { matmul_precision = atoi(argv[i+1]); }
+        else { fprintf(stderr, "usage: %s [-k impl] [-p precision]\n", argv[0]); exit(EXIT_FAILURE); }
+    }
+    if (matmul_precision == MATMUL_PREC_BF16) { g13_tol = 1e-2f; } // TODO Pol: relaxed BF16 tolerance
+    printf("matmul_forward impl: %s, precision: %s, tolerance: %g\n",
+           matmul_fwd_impl_name(matmul_fwd_impl), matmul_precision_name(matmul_precision), g13_tol);
 
     // set up the device
     int deviceIdx = 0;
@@ -112,7 +126,7 @@ int main(int argc, char *argv[]) {
             }
             float diff = fabsf(expected_logits[bt*V + v] - logits_cpu[i]);
             max_diff = fmaxf(max_diff, diff);
-            if (diff >= 1e-2f) {
+            if (diff >= g13_tol) {
                 printf("MISMATCH AT INDEX %d,%d: ", bt, v);
                 printf("%f %f\n", expected_logits[bt*V + v], logits_cpu[i]);
                 logits_ok = 0;
@@ -141,7 +155,7 @@ int main(int argc, char *argv[]) {
             free(logits_cpu);
 
             // compare the achieved loss
-            if (fabsf(model.mean_loss - *expected_loss) >= 1e-2) {
+            if (fabsf(model.mean_loss - *expected_loss) >= g13_tol) {
                 printf("LOSS MISMATCH: %f %f\n", model.mean_loss, *expected_loss);
                 allok = 0;
             } else {
@@ -210,7 +224,7 @@ int main(int argc, char *argv[]) {
 
     // compare
     for (int i = 0; i < 10; i++) {
-        if (fabsf(losses[i] - expected_losses[i]) >= 1e-2) {
+        if (fabsf(losses[i] - expected_losses[i]) >= g13_tol) {
             printf("LOSS MISMATCH AT STEP %d: %f %f\n", i, losses[i], expected_losses[i]);
             allok = 0;
         } else {
