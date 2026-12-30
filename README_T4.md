@@ -61,6 +61,31 @@ so outputs that are small because of cancellation have huge relative errors even
 The limits are about 2x the largest error measured. A real bug (wrong layout, missing bias) gives errors of
 order 1, which is about 256 u, so the test still catches it.
 
+## Conversion kernel (`dev/cuda/convert_bf16.cu`)
+
+Standalone test and benchmark of the FP32 to BF16 conversion, before it went into the trainer:
+
+```bash
+source scripts/g13_env.sh
+cd dev/cuda
+make convert_bf16
+./convert_bf16 1   # kernel 1: one thread per element
+./convert_bf16 2   # kernel 2: 4 elements per thread (float4 load, 4 bf16 packed in one 8 byte store), used in the trainer
+```
+
+- Correctness: the output is compared bit by bit with a CPU reference (round to nearest even), for random values
+  with exponents from 2^-20 to 2^20 (9006 exact ties), special values (+-0, +-inf, NaN, +-FLT_MAX, a denormal),
+  four sizes (one of them odd, 2^20 + 3) and four block sizes. Both kernels are bit exact.
+- Speed, with the L2 flushed before each call (6 bytes moved per element):
+
+| Size | `cudaMemcpy` D2D | kernel 1 | kernel 2 | kernel 2 vs 1 |
+|---|---|---|---|---|
+| `wte`, 38.6M elements | 0.806 ms, 384 GB/s | 0.844 ms, 275 GB/s | 0.596 ms, 389 GB/s | 1.42x |
+| `att`, 50.3M elements | 1.049 ms, 384 GB/s | 1.099 ms, 275 GB/s | 0.775 ms, 390 GB/s | 1.42x |
+
+Kernel 2 reaches the bandwidth of a device to device copy, so the conversion cannot get faster;
+it can only be removed (by keeping the operands in BF16).
+
 ## Reproduce the results
 
 From the repo root on the server, with the group scripts:
@@ -134,7 +159,7 @@ Kernel time of one training step (nsys, ms):
 | **total** | **762.2** | **392.8** | **181.3** |
 
 - The forward pass goes from 256.7 to 70.5 ms (GPU time per NVTX range), the backward pass from 129.3 to 104.8 ms.
-- The forward GEMMs of one layer go from 12.56 ms (`kernel4`, ~4.6 TFLOP/s) to 0.83 ms (~67 TFLOP/s),
+- The forward GEMMs of one layer go from 12.56 ms (`kernel4`, ~4.6 TFLOP/s) to 0.84 ms (~67 TFLOP/s),
   and their DRAM traffic from 1050 MB to 230 MB.
 - The cost of the design is 27.4 ms per step: 20.4 ms of conversions and 7.0 ms for the separate bias kernel.
 - BF16 needs 467 MiB more memory for the two scratch buffers.
