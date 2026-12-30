@@ -217,7 +217,14 @@ int cudaMallocConditionallyManaged(void** out, size_t bytes, const char *file, i
         // if we OOM, fallback to a managed allocation. slower but at least won't crash.
         cudaGetLastError(); // reset the error before the next API call
         cudaCheck_(cudaMallocManaged(out, bytes), file, line);
+#if CUDART_VERSION >= 13000
+        // CUDA 13 removed the int-device overload; the location is now a cudaMemLocation
+        cudaMemLocation loc = {};
+        loc.type = cudaMemLocationTypeHost;
+        cudaCheck_(cudaMemAdvise(*out, bytes, cudaMemAdviseSetPreferredLocation, loc), file, line);
+#else
         cudaCheck_(cudaMemAdvise(*out, bytes, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId), file, line);
+#endif
         return 1;
     } else {
         cudaCheck_(err, file, line);

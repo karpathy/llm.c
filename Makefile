@@ -51,7 +51,7 @@ ifneq ($(CI),true) # if not in CI, then use the GPU query
     ifneq ($(call file_exists_in_path, nvidia-smi),)
       # Get the compute capabilities of all GPUs
       # Remove decimal points, sort numerically in ascending order, and select the first (lowest) value
-      GPU_COMPUTE_CAPABILITY=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | sed 's/\.//g' | sort -n | head -n 1)
+      GPU_COMPUTE_CAPABILITY=$(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader | sed "s/\.//g" | sort -n | head -n 1)
       GPU_COMPUTE_CAPABILITY := $(strip $(GPU_COMPUTE_CAPABILITY))
     endif
   endif
@@ -202,7 +202,7 @@ else
     # Detect if running on macOS or Linux
     ifeq ($(SHELL_UNAME), Darwin)
       $(info ✗ Multi-GPU on CUDA on Darwin is not supported, skipping NCCL support)
-    else ifeq ($(shell dpkg -l | grep -q nccl && echo "exists"), exists)
+    else ifeq ($(shell dpkg -l | grep -q libnccl-dev && echo "exists"), exists)
       $(info ✓ NCCL found, OK to train with multiple GPUs)
       NVCC_FLAGS += -DMULTI_GPU
       NVCC_LDLIBS += -lnccl
