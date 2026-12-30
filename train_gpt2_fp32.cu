@@ -25,6 +25,7 @@ the layernorms are connected to the residuals so we += in layernorm backward.
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <nvtx3/nvToolsExt.h> // header-only in CUDA 12, used for nsys ranges
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 // our own utilities
@@ -64,11 +65,44 @@ void cublasCheck(cublasStatus_t status, const char *file, int line)
 static cublasComputeType_t cublas_compute_type;
 cublasHandle_t cublas_handle;
 
-// 1 = gemm operands in bf16, 0 = fp32/tf32 (set with -p in main)
-int use_bf16 = 0;
-// bf16 copies of the two gemm operands
+// ----------------------------------------------------------------------------
+// Group 13: matmul selection, set on the command line
+//   -k  forward matmul implementation (T3, Joan)
+//   -p  precision of the linear layer matmuls, forward and backward (T4, Pol); attention stays fp32/tf32
+// The two combine, e.g. -k 2 -p 0 (cuBLASLt, FP32) vs -k 2 -p 1 (cuBLASLt, BF16).
+enum MatmulFwdImpl {
+    MATMUL_FWD_KERNEL4  = 0, // original hand-written kernel (baseline)
+    MATMUL_FWD_CUBLAS   = 1, // T3: cublasSgemm
+    MATMUL_FWD_CUBLASLT = 2, // T3: cuBLASLt, bias (+GELU) fused as epilogue
+    MATMUL_FWD_NUM_IMPLS
+};
+enum MatmulPrecision {
+    MATMUL_PREC_FP32 = 0, // FP32 storage (TF32 Tensor Cores in cuBLAS if -f 1)
+    MATMUL_PREC_BF16 = 1, // T4: BF16 operands, FP32 accumulation
+    MATMUL_PREC_NUM
+};
+static int matmul_fwd_impl = MATMUL_FWD_KERNEL4;
+static int matmul_precision = MATMUL_PREC_FP32;
+static const char* matmul_fwd_impl_name(int k) {
+    switch (k) {
+        case MATMUL_FWD_KERNEL4:  return "kernel4";
+        case MATMUL_FWD_CUBLAS:   return "cublas";
+        case MATMUL_FWD_CUBLASLT: return "cublasLt";
+        default:                  return "unknown";
+    }
+}
+static const char* matmul_precision_name(int p) {
+    switch (p) {
+        case MATMUL_PREC_FP32: return "fp32";
+        case MATMUL_PREC_BF16: return "bf16";
+        default:               return "unknown";
+    }
+}
+
+// T4: bf16 copies of the two gemm operands, reused by every gemm
 __nv_bfloat16* bf16_a = NULL;
 __nv_bfloat16* bf16_b = NULL;
+size_t bf16_scratch_bytes = 0;
 
 namespace cg = cooperative_groups;
 
@@ -775,7 +809,8 @@ void bf16_scratch_alloc(int B, int T, int C, int Vp) {
     size_t b_size = (size_t)B * T * Vp;
     cudaCheck(cudaMalloc((void**)&bf16_a, a_size * sizeof(__nv_bfloat16)));
     cudaCheck(cudaMalloc((void**)&bf16_b, b_size * sizeof(__nv_bfloat16)));
-    printf("allocated %zu MiB for bf16 gemm operands\n", ((a_size + b_size) * sizeof(__nv_bfloat16)) >> 20);
+    bf16_scratch_bytes = (a_size + b_size) * sizeof(__nv_bfloat16);
+    printf("allocated %zu MiB for bf16 gemm operands\n", bf16_scratch_bytes >> 20);
 }
 
 void add_bias(float* out, const float* bias, int N, int OC) {
@@ -805,22 +840,52 @@ void matmul_forward_bf16(float* out,
     }
 }
 
-// kernel 1 is the most naive matmul kernel
-void matmul_forward(float* out,
+void gelu_forward(float* out, const float* inp, int N); // defined further down
+
+// Group 13: the shared forward matmul wrapper. Every forward matmul of the model goes through here.
+//   out      (B,T,OC)  inp @ weight^T (+ bias). With GELU this is the value BEFORE GELU,
+//                      which gelu_backward needs, so it must always be written.
+//   gelu_out (B,T,OC)  NULL: no GELU. Non-NULL: also write GELU(out) here.
+//   inp      (B,T,C), weight (OC,C), bias (OC) or NULL (the final logits matmul has no bias)
+// So what is applied after the matmul is: nothing (bias NULL), bias, or bias + GELU (gelu_out set).
+// An implementation that cannot fuse GELU leaves it to the fallback at the end of this function.
+void matmul_forward(float* out, float* gelu_out,
                     const float* inp, const float* weight, const float* bias,
                     int B, int T, int C, int OC) {
-    // out is (B,T,OC). OC is short for "output channels", e.g. OC = 4 * C
-    // inp is (B,T,C), weight is (OC, C), bias is (OC)
-    if (use_bf16) {
+    int gelu_done = 0; // set to 1 in a case that fuses GELU and has written gelu_out itself
+    if (matmul_precision == MATMUL_PREC_BF16) {
+        // T4: bf16 operands with cublasGemmEx (-k 1), kernel4 has no bf16 version, cuBLASLt bf16 is not done yet
+        if (matmul_fwd_impl != MATMUL_FWD_CUBLAS) {
+            fprintf(stderr, "matmul_forward: bf16 is only implemented for -k 1 (cublas), not for %s\n",
+                    matmul_fwd_impl_name(matmul_fwd_impl));
+            exit(EXIT_FAILURE);
+        }
         matmul_forward_bf16(out, inp, weight, bias, B, T, C, OC);
+        if (gelu_out != NULL) {
+            gelu_forward(gelu_out, out, B * T * OC);
+        }
         return;
     }
-    int sqrt_block_size = 16;
-
-    dim3 gridDim(CEIL_DIV(B * T, 8*sqrt_block_size), CEIL_DIV(OC, 8*sqrt_block_size));
-    dim3 blockDim(sqrt_block_size, sqrt_block_size);
-    matmul_forward_kernel4<<<gridDim, blockDim>>>(out, inp, weight, bias, C, OC);
+    switch (matmul_fwd_impl) {
+        case MATMUL_FWD_KERNEL4: {
+            int sqrt_block_size = 16;
+            dim3 gridDim(CEIL_DIV(B * T, 8*sqrt_block_size), CEIL_DIV(OC, 8*sqrt_block_size));
+            dim3 blockDim(sqrt_block_size, sqrt_block_size);
+            matmul_forward_kernel4<<<gridDim, blockDim>>>(out, inp, weight, bias, C, OC);
+            break;
+        }
+        // case MATMUL_FWD_CUBLAS:   ... T3 (Joan): cublasSgemm, then bias
+        // case MATMUL_FWD_CUBLASLT: ... T3 (Joan): cuBLASLt, bias / bias+GELU epilogue
+        //                               (GELU_AUX epilogue writes both out and gelu_out, then gelu_done = 1)
+        default:
+            fprintf(stderr, "matmul_forward: implementation %d (%s) not implemented yet\n",
+                    matmul_fwd_impl, matmul_fwd_impl_name(matmul_fwd_impl));
+            exit(EXIT_FAILURE);
+    }
     cudaCheck(cudaGetLastError());
+    if (gelu_out != NULL && !gelu_done) {
+        gelu_forward(gelu_out, out, B * T * OC); // fallback: separate GELU kernel, same result
+    }
 }
 
 void attention_forward(float* out, float* qkvr, float* att,
@@ -896,7 +961,7 @@ void matmul_backward(float* dinp, float* dweight, float* dbias,
                      int B, int T, int C, int OC) {
     float one = 1.0f;
     float zero = 0.0f;
-    if (use_bf16) {
+    if (matmul_precision == MATMUL_PREC_BF16) {
         // bf16 operands, fp32 accumulate and output
         convert_to_bf16(bf16_a, weight, OC * C);
         convert_to_bf16(bf16_b, dout, B * T * OC);
@@ -1312,7 +1377,7 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
         model->acts_memory = malloc_and_point_activations(&model->acts, model->act_sizes);
         printf("allocated %zu MiB for activations\n", (num_activations * sizeof(float)) >> 20); // >> 20 is /(1024*1024)
         // the forward runs first, so the bf16 operands are allocated here
-        if (use_bf16) {
+        if (matmul_precision == MATMUL_PREC_BF16) {
             bf16_scratch_alloc(B, T, model->config.channels, model->config.padded_vocab_size);
         }
         // also create memory for caching inputs and targets
@@ -1380,20 +1445,19 @@ void gpt2_forward(GPT2 *model, int* inputs, int* targets, int B, int T) {
 
         // now do the forward pass
         layernorm_forward(l_ln1, l_ln1_mean, l_ln1_rstd, residual, l_ln1w, l_ln1b, B, T, C);
-        matmul_forward(scratch, l_ln1, l_qkvw, l_qkvb, B, T, C, 3*C);
+        matmul_forward(scratch, NULL, l_ln1, l_qkvw, l_qkvb, B, T, C, 3*C);
         attention_forward(l_atty, l_qkvr, l_att, scratch, B, T, C, NH);
-        matmul_forward(l_attproj, l_atty, l_attprojw, l_attprojb, B, T, C, C);
+        matmul_forward(l_attproj, NULL, l_atty, l_attprojw, l_attprojb, B, T, C, C);
         residual_forward(l_residual2, residual, l_attproj, B*T*C);
         layernorm_forward(l_ln2, l_ln2_mean, l_ln2_rstd, l_residual2, l_ln2w, l_ln2b, B, T, C);
-        matmul_forward(l_fch, l_ln2, l_fcw, l_fcb, B, T, C, 4*C);
-        gelu_forward(l_fch_gelu, l_fch, B*T*4*C);
-        matmul_forward(l_fcproj, l_fch_gelu, l_fcprojw, l_fcprojb, B, T, 4*C, C);
+        matmul_forward(l_fch, l_fch_gelu, l_ln2, l_fcw, l_fcb, B, T, C, 4*C); // bias + GELU
+        matmul_forward(l_fcproj, NULL, l_fch_gelu, l_fcprojw, l_fcprojb, B, T, 4*C, C);
         residual_forward(l_residual3, l_residual2, l_fcproj, B*T*C);
     }
 
     residual = acts.residual3 + (L-1) * B * T * C; // last residual is in residual3
     layernorm_forward(acts.lnf, acts.lnf_mean, acts.lnf_rstd, residual, params.lnfw, params.lnfb, B, T, C);
-    matmul_forward(acts.output, acts.lnf, params.wte, NULL, B, T, C, Vp);
+    matmul_forward(acts.output, NULL, acts.lnf, params.wte, NULL, B, T, C, Vp);
 
     // also forward the cross-entropy loss function if we have the targets
     if (targets != NULL) {
@@ -1633,13 +1697,13 @@ void logger_init(Logger *logger, const char *filename) {
 
 void logger_log_val(Logger *logger, int step, float val_loss) {
     if (logger->logfile != NULL) {
-        fprintf(logger->logfile, "s:%d tel:%.4f\n", step, val_loss);
+        fprintf(logger->logfile, "s:%d tel:%.6f\n", step, val_loss);
     }
 }
 
 void logger_log_train(Logger *logger, int step, float train_loss) {
     if (logger->logfile != NULL) {
-        fprintf(logger->logfile, "s:%d trl:%.4f\n", step, train_loss);
+        fprintf(logger->logfile, "s:%d trl:%.6f\n", step, train_loss);
         if (step % 10 == 0) { fflush(logger->logfile); }
     }
 }
@@ -1664,7 +1728,10 @@ void error_usage() {
     fprintf(stderr, "  -m <int>    val_max_steps, up to how many val batches to estimate val loss? (default = 20)\n");
     fprintf(stderr, "  -s <int>    sample_every, how often we inference the model (default = 20)\n");
     fprintf(stderr, "  -g <int>    genT, how many steps of inference we do (default = 64)\n");
-    fprintf(stderr, "  -p <string> precision of the matmuls: fp32, tf32 or bf16 (default = tf32)\n");
+    fprintf(stderr, "  -f <int>    TF32 for cuBLAS: 1 = on if GPU supports it (default), 0 = pure FP32\n");
+    fprintf(stderr, "  -k <int>    forward matmul: 0 kernel4, 1 cublas, 2 cublasLt (default = 0)\n");
+    fprintf(stderr, "  -p <int>    precision of the linear matmuls: 0 fp32, 1 bf16 (needs -k 1) (default = 0)\n");
+    fprintf(stderr, "  -w <int>    warm-up steps excluded from the timing summary (default = 3)\n");
     exit(EXIT_FAILURE);
 }
 
@@ -1683,7 +1750,8 @@ int main(int argc, char *argv[]) {
     int val_max_steps = 20; // how many batches max do we eval for validation loss?
     int sample_every = 20; // every how many steps to do inference?
     int genT = 64; // number of steps of inference we will do
-    const char* precision = "tf32"; // fp32, tf32 or bf16
+    int use_tf32 = 1; // -f: 0 gives the pure FP32 accuracy reference
+    int warmup_steps = 3; // -w: steps excluded from the timing summary
     for (int i = 1; i < argc; i+=2) {
         if (i + 1 >= argc) { error_usage(); } // must have arg after flag
         if (argv[i][0] != '-') { error_usage(); } // must start with dash
@@ -1699,7 +1767,10 @@ int main(int argc, char *argv[]) {
         else if (argv[i][1] == 'm') { val_max_steps = atoi(argv[i+1]); }
         else if (argv[i][1] == 's') { sample_every = atoi(argv[i+1]); }
         else if (argv[i][1] == 'g') { genT = atoi(argv[i+1]); }
-        else if (argv[i][1] == 'p') { precision = argv[i+1]; }
+        else if (argv[i][1] == 'f') { use_tf32 = atoi(argv[i+1]); }
+        else if (argv[i][1] == 'k') { matmul_fwd_impl = atoi(argv[i+1]); }
+        else if (argv[i][1] == 'p') { matmul_precision = atoi(argv[i+1]); }
+        else if (argv[i][1] == 'w') { warmup_steps = atoi(argv[i+1]); }
         else { error_usage(); }
     }
     printf("+-----------------------+----------------------------------------------------+\n");
@@ -1716,6 +1787,8 @@ int main(int argc, char *argv[]) {
     printf("| sample_every          | %-50d |\n", sample_every);
     printf("| genT                  | %-50d |\n", genT);
     printf("+-----------------------+----------------------------------------------------+\n");
+    if (matmul_fwd_impl < 0 || matmul_fwd_impl >= MATMUL_FWD_NUM_IMPLS) { error_usage(); }
+    if (matmul_precision < 0 || matmul_precision >= MATMUL_PREC_NUM) { error_usage(); }
 
     // set up the device
     int deviceIdx = 0;
@@ -1725,22 +1798,14 @@ int main(int argc, char *argv[]) {
     // setup cuBLAS and cuBLASLt
     cublasCheck(cublasCreate(&cublas_handle));
     // TF32 precision is equivalent to torch.set_float32_matmul_precision('high')
-    int enable_tf32 = deviceProp.major >= 8 ? 1 : 0;
-    // fp32 turns tf32 off, bf16 keeps tf32 for the gemms that are not bf16 yet
-    if (strcmp(precision, "fp32") == 0) {
-        enable_tf32 = 0;
-    } else if (strcmp(precision, "bf16") == 0) {
-        use_bf16 = 1;
-    } else if (strcmp(precision, "tf32") != 0) {
-        error_usage();
-    }
+    int enable_tf32 = (use_tf32 && deviceProp.major >= 8) ? 1 : 0;
     cublas_compute_type = enable_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
     cublasMath_t cublas_math_mode = enable_tf32 ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_DEFAULT_MATH;
     cublasCheck(cublasSetMathMode(cublas_handle, cublas_math_mode));
     printf("| device                | %-50s |\n", deviceProp.name);
-    printf("| precision             | %-50s |\n", precision);
     printf("| TF32                  | %-50s |\n", enable_tf32 ? "enabled" : "disabled");
-    printf("| BF16 gemm operands    | %-50s |\n", use_bf16 ? "enabled" : "disabled");
+    printf("| matmul_forward impl   | %-50s |\n", matmul_fwd_impl_name(matmul_fwd_impl));
+    printf("| matmul precision      | %-50s |\n", matmul_precision_name(matmul_precision));
     printf("+-----------------------+----------------------------------------------------+\n");
 
     // build the GPT-2 model from a checkpoint
@@ -1785,6 +1850,10 @@ int main(int argc, char *argv[]) {
     // train
     struct timespec start, end;
     double total_sum_iteration_time_s = 0.0;
+    double timed_sum_s = 0.0, timed_sumsq_s = 0.0; // steps after warm-up only
+    int timed_steps = 0;
+    size_t peak_used_bytes = 0;
+    float first_val_loss = -1.0f, last_val_loss = -1.0f, last_train_loss = -1.0f;
     for (int step = 0; step <= train_num_batches; step++) {
         int last_step = step == train_num_batches;
 
@@ -1798,6 +1867,8 @@ int main(int argc, char *argv[]) {
                 val_loss += model.mean_loss;
             }
             val_loss /= val_num_batches;
+            if (step == 0) { first_val_loss = val_loss; }
+            last_val_loss = val_loss;
             printf("val loss %f\n", val_loss);
             logger_log_val(&logger, step, val_loss);
         }
@@ -1846,22 +1917,54 @@ int main(int argc, char *argv[]) {
         if (last_step) { break; }
 
         // do a training step
+        nvtxRangePushA(step < warmup_steps ? "warmup_step" : "train_step");
         clock_gettime(CLOCK_MONOTONIC, &start);
         dataloader_next_batch(&train_loader);
+        nvtxRangePushA("forward");
         gpt2_forward(&model, train_loader.inputs, train_loader.targets, B, T);
+        nvtxRangePop();
+        nvtxRangePushA("backward");
         gpt2_zero_grad(&model);
         gpt2_backward(&model);
+        nvtxRangePop();
+        nvtxRangePushA("update");
         gpt2_update(&model, learning_rate, 0.9f, 0.999f, 1e-8f, 0.0f, step+1);
+        nvtxRangePop();
         cudaCheck(cudaDeviceSynchronize()); // finish all CUDA work to get correct precise timings
         clock_gettime(CLOCK_MONOTONIC, &end);
+        nvtxRangePop();
         double time_elapsed_s = (end.tv_sec - start.tv_sec) + (end.tv_nsec - start.tv_nsec) / 1e9;
         total_sum_iteration_time_s += time_elapsed_s;
+        last_train_loss = model.mean_loss;
+        if (step >= warmup_steps) {
+            timed_sum_s += time_elapsed_s;
+            timed_sumsq_s += time_elapsed_s * time_elapsed_s;
+            timed_steps++;
+        }
+        size_t free_b, total_b;
+        cudaCheck(cudaMemGetInfo(&free_b, &total_b)); // device (MIG slice) memory in use, incl. cuBLAS workspace
+        if (total_b - free_b > peak_used_bytes) { peak_used_bytes = total_b - free_b; }
         int tokens_per_second = (B * T) / time_elapsed_s;
         printf("step %4d/%d: train loss %f (%f ms, %d tok/s)\n", step + 1, train_num_batches, model.mean_loss, time_elapsed_s * 1000, tokens_per_second);
         logger_log_train(&logger, step, model.mean_loss);
     }
     // add a total average, for optimizations that are only mild improvements
     printf("total average iteration time: %f ms\n", total_sum_iteration_time_s / train_num_batches * 1000);
+    // one machine-readable summary line, parsed by scripts/g13_bench.sh.
+    // gpu_mem_mib = highest device memory in use (cudaMemGetInfo) seen after any step: includes cuBLAS workspace and CUDA context
+    double mean_s = timed_steps > 0 ? timed_sum_s / timed_steps : 0.0;
+    double var_s = timed_steps > 1 ? (timed_sumsq_s - timed_steps * mean_s * mean_s) / (timed_steps - 1) : 0.0;
+    // llm.c's own GPU buffers: weights, gradients, AdamW m and v, activations, activation gradients
+    // (+ the bf16 gemm operands of T4, 0 in fp32)
+    size_t llmc_bytes = (4 * model.num_parameters + model.num_activations + model.num_grad_acts) * sizeof(float) + bf16_scratch_bytes;
+    printf("RESULT tf32=%d impl=%s precision=%s steps=%d warmup=%d mean_ms=%.3f std_ms=%.3f tok_per_s=%.0f "
+           "llmc_mem_mib=%.0f gpu_mem_mib=%.0f first_val_loss=%.6f final_val_loss=%.6f final_train_loss=%.6f\n",
+           enable_tf32, matmul_fwd_impl_name(matmul_fwd_impl), matmul_precision_name(matmul_precision),
+           timed_steps, warmup_steps,
+           mean_s * 1000, (var_s > 0 ? sqrt(var_s) : 0.0) * 1000,
+           mean_s > 0 ? (B * T) / mean_s : 0.0,
+           llmc_bytes / (1024.0 * 1024.0), peak_used_bytes / (1024.0 * 1024.0),
+           first_val_loss, last_val_loss, last_train_loss);
 
     // free
     dataloader_free(&train_loader);

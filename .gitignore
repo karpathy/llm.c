@@ -34,3 +34,9 @@ dev/cuda/global_norm
 
 # log files
 *.log
+
+# Group 13: large profiler files stay on the server (CSV summaries are committed)
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+.ipynb_checkpoints/
