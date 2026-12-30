@@ -44,6 +44,11 @@ static const PerfData AMPERE_DATACENTER = {156.f, 312.f, 312.f, 312.f, -1.f, -1.
 static const PerfData AMPERE_CONSUMER = {40.f, 80.f, 80.f, 160.f, -1.f, -1.f, 1860.f, 336.f};
 static const PerfData HOPPER = {378.f, 756.f, 756.f, 756.f, 1513.f, 1513.f, 1620.f, 456.f};
 static const PerfData ADA = {82.6f, 165.2f, 165.2f, 330.3f, 330.3f, 660.6f, 2520.f, 512.f};
+// GB10 (DGX Spark, sm_121): NVIDIA publishes only "1 PFLOP FP4" (2:4 sparse). Dense values below are
+// derived from that by the usual halving (FP4 dense 500 -> FP8 250 -> BF16/FP16 125 -> TF32 62.5),
+// so treat them as estimates. Sanity check: a large BF16 cuBLAS GEMM sustains ~82 TFLOPS on this chip.
+// 48 SMs x 4 tensor cores = 192 TCs; the clock is the device-reported 2418 MHz (no scaling applied).
+static const PerfData BLACKWELL_GB10 = {62.5f, 125.f, 125.f, 125.f, 250.f, 250.f, 2418.f, 192.f};
 
 typedef struct {
     const char* name;
@@ -92,6 +97,7 @@ static GPUEntry gpu_db[] = {
     {"NVIDIA GeForce RTX 4060", &ADA, 96, 2460},
     {"NVIDIA H100 PCIe", &HOPPER, 456, 1620},
     {"NVIDIA H100 80GB HBM3", &HOPPER, 528, 1830}, // HBM3 = SXM5
+    {"NVIDIA GB10", &BLACKWELL_GB10, 192, 2418}, // DGX Spark
 };
 
 float get_flops_promised(const char* device, int precision_mode) {
