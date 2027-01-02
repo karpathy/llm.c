@@ -185,46 +185,74 @@ void matmul_forward(float* out,
                     const float* inp, const float* weight, const float* bias,
                     int B, int T, int C, int OC) {
     // most of the running time is spent here and in matmul_backward
-    // therefore, the implementation below is very mildly optimized
     // this function is otherwise identical to that of matmul_forward_naive()
     // OC is short for "output channels"
     // inp is (B,T,C), weight is (OC, C), bias is (OC)
     // out will be (B,T,OC)
 
-    // make sure the tiled loop will be correct or fallback to naive version
-    const int LOOP_UNROLL = 8;
-    if (B*T % LOOP_UNROLL != 0) {
+    // make sure the 4x4 tiled loop will be correct or fallback to naive version
+    int BT = B * T;
+    if (BT % 4 != 0 || OC % 4 != 0) {
         matmul_forward_naive(out, inp, weight, bias, B, T, C, OC);
         return;
     }
 
-    // collapse the B and T loops into one and turn it into a strided loop.
-    // then we can tile the inner loop, and reuse the loaded weight LOOP_UNROLL many times
+    // parallelize over 4-row tiles of weight so each tile (4 * C floats) stays hot in L1/L2
+    // across all B*T tokens, streaming the large weight matrix once instead of once per token tile.
     #pragma omp parallel for
-    for (int obt = 0; obt < B * T; obt += LOOP_UNROLL) {
-        for (int o = 0; o < OC; o++) {
-            // we'll keep LOOP_UNROLL many results in registers
-            float result[LOOP_UNROLL];
-            // initialize the bias, if it exists
-            for (int ibt = 0; ibt < LOOP_UNROLL; ibt++) {
-                result[ibt] = (bias != NULL) ? bias[o] : 0.0f;
-            }
-            // inner loops. Because we do LOOP_UNROLL steps of inner bt, we can cache
-            // the value of weight[i + o * C] and reuse it.
-            // we compile with -Ofast, so the compiler will turn the inner loop into FMAs
+    for (int oo = 0; oo < OC; oo += 4) {
+        const float* __restrict w0 = weight + (size_t)(oo + 0) * C;
+        const float* __restrict w1 = weight + (size_t)(oo + 1) * C;
+        const float* __restrict w2 = weight + (size_t)(oo + 2) * C;
+        const float* __restrict w3 = weight + (size_t)(oo + 3) * C;
+        float b0 = (bias != NULL) ? bias[oo + 0] : 0.0f;
+        float b1 = (bias != NULL) ? bias[oo + 1] : 0.0f;
+        float b2 = (bias != NULL) ? bias[oo + 2] : 0.0f;
+        float b3 = (bias != NULL) ? bias[oo + 3] : 0.0f;
+        for (int obt = 0; obt < BT; obt += 4) {
+            const float* __restrict inp0 = inp + (size_t)(obt + 0) * C;
+            const float* __restrict inp1 = inp + (size_t)(obt + 1) * C;
+            const float* __restrict inp2 = inp + (size_t)(obt + 2) * C;
+            const float* __restrict inp3 = inp + (size_t)(obt + 3) * C;
+            float r00 = b0, r01 = b1, r02 = b2, r03 = b3;
+            float r10 = b0, r11 = b1, r12 = b2, r13 = b3;
+            float r20 = b0, r21 = b1, r22 = b2, r23 = b3;
+            float r30 = b0, r31 = b1, r32 = b2, r33 = b3;
             for (int i = 0; i < C; i++) {
-                float w = weight[i + o * C];
-                for (int ibt = 0; ibt < LOOP_UNROLL; ibt++) {
-                    int bt = obt + ibt;
-                    result[ibt] += inp[bt * C + i] * w;
-                }
+                float a0 = inp0[i], a1 = inp1[i], a2 = inp2[i], a3 = inp3[i];
+                float v0 = w0[i], v1 = w1[i], v2 = w2[i], v3 = w3[i];
+                r00 += a0 * v0; r01 += a0 * v1; r02 += a0 * v2; r03 += a0 * v3;
+                r10 += a1 * v0; r11 += a1 * v1; r12 += a1 * v2; r13 += a1 * v3;
+                r20 += a2 * v0; r21 += a2 * v1; r22 += a2 * v2; r23 += a2 * v3;
+                r30 += a3 * v0; r31 += a3 * v1; r32 += a3 * v2; r33 += a3 * v3;
             }
-            // write back results to main memory
-            for (int ibt = 0; ibt < LOOP_UNROLL; ibt++) {
-                int bt = obt + ibt;
-                out[bt * OC + o] = result[ibt];
-            }
+            float* out0 = out + (size_t)(obt + 0) * OC + oo;
+            float* out1 = out + (size_t)(obt + 1) * OC + oo;
+            float* out2 = out + (size_t)(obt + 2) * OC + oo;
+            float* out3 = out + (size_t)(obt + 3) * OC + oo;
+            out0[0] = r00; out0[1] = r01; out0[2] = r02; out0[3] = r03;
+            out1[0] = r10; out1[1] = r11; out1[2] = r12; out1[3] = r13;
+            out2[0] = r20; out2[1] = r21; out2[2] = r22; out2[3] = r23;
+            out3[0] = r30; out3[1] = r31; out3[2] = r32; out3[3] = r33;
         }
+    }
+}
+
+static inline void matmul_backward_acc4x4(
+    float* __restrict y0, float* __restrict y1, float* __restrict y2, float* __restrict y3,
+    const float* __restrict x0, const float* __restrict x1, const float* __restrict x2, const float* __restrict x3,
+    float c00, float c01, float c02, float c03,
+    float c10, float c11, float c12, float c13,
+    float c20, float c21, float c22, float c23,
+    float c30, float c31, float c32, float c33,
+    int n) {
+    // 4x4 rank-4 outer-product update preserving exact sequential accumulation order
+    for (int i = 0; i < n; i++) {
+        float v0 = x0[i], v1 = x1[i], v2 = x2[i], v3 = x3[i];
+        y0[i] = (((y0[i] + v0 * c00) + v1 * c01) + v2 * c02) + v3 * c03;
+        y1[i] = (((y1[i] + v0 * c10) + v1 * c11) + v2 * c12) + v3 * c13;
+        y2[i] = (((y2[i] + v0 * c20) + v1 * c21) + v2 * c22) + v3 * c23;
+        y3[i] = (((y3[i] + v0 * c30) + v1 * c31) + v2 * c32) + v3 * c33;
     }
 }
 
@@ -232,36 +260,159 @@ void matmul_backward(float* dinp, float* dweight, float* dbias,
                      const float* dout, const float* inp, const float* weight,
                      int B, int T, int C, int OC) {
     // most of the running time is spent here and in matmul_forward
-    // this backward could be done in a single "round" of loops
-    // but that doesn't afford an efficient parallelization strategy
+    // block over output channels (O_BLK=64 -> 64*256*4 = 64 KB weight tile in L2)
+    // and input channels (I_BLK=256 -> 4*256*4 = 4 KB accumulator tile in L1D)
+    int BT = B * T;
+    const int O_BLK = 64;
+    const int I_BLK = 256;
 
-    // backward into inp first, parallelize over B,T
-    #pragma omp parallel for collapse(2)
-    for (int b = 0; b < B; b++) {
-        for (int t = 0; t < T; t++) {
-            const float* dout_bt = dout + b * T * OC + t * OC;
-            float* dinp_bt = dinp + b * T * C + t * C;
-            for (int o = 0; o < OC; o++) {
-                const float* wrow = weight + o*C;
-                float d = dout_bt[o];
-                for (int i = 0; i < C; i++) {
-                    dinp_bt[i] += wrow[i] * d;
+    // backward into inp first, partitioning B*T across threads so each thread owns disjoint dinp rows
+    #pragma omp parallel
+    {
+        int tid = 0, nthreads = 1;
+        #ifdef OMP
+        tid = omp_get_thread_num();
+        nthreads = omp_get_num_threads();
+        #endif
+        int nblocks = (BT + 3) / 4;
+        int b_start = (int)(((size_t)nblocks * tid) / nthreads) * 4;
+        int b_end = (int)(((size_t)nblocks * (tid + 1)) / nthreads) * 4;
+        if (b_start > BT) b_start = BT;
+        if (b_end > BT) b_end = BT;
+
+        for (int ob = 0; ob < OC; ob += O_BLK) {
+            int o_end = (ob + O_BLK < OC) ? ob + O_BLK : OC;
+            for (int ii = 0; ii < C; ii += I_BLK) {
+                int len = (ii + I_BLK < C) ? I_BLK : (C - ii);
+                int bt = b_start;
+                for (; bt + 4 <= b_end; bt += 4) {
+                    float* di0 = dinp + (size_t)(bt + 0) * C + ii;
+                    float* di1 = dinp + (size_t)(bt + 1) * C + ii;
+                    float* di2 = dinp + (size_t)(bt + 2) * C + ii;
+                    float* di3 = dinp + (size_t)(bt + 3) * C + ii;
+                    int oo = ob;
+                    for (; oo + 4 <= o_end; oo += 4) {
+                        const float* d0 = dout + (size_t)(bt + 0) * OC + oo;
+                        const float* d1 = dout + (size_t)(bt + 1) * OC + oo;
+                        const float* d2 = dout + (size_t)(bt + 2) * OC + oo;
+                        const float* d3 = dout + (size_t)(bt + 3) * OC + oo;
+                        matmul_backward_acc4x4(
+                            di0, di1, di2, di3,
+                            weight + (size_t)(oo + 0) * C + ii,
+                            weight + (size_t)(oo + 1) * C + ii,
+                            weight + (size_t)(oo + 2) * C + ii,
+                            weight + (size_t)(oo + 3) * C + ii,
+                            d0[0], d0[1], d0[2], d0[3],
+                            d1[0], d1[1], d1[2], d1[3],
+                            d2[0], d2[1], d2[2], d2[3],
+                            d3[0], d3[1], d3[2], d3[3], len);
+                    }
+                    for (; oo < o_end; oo++) {
+                        const float* w0 = weight + (size_t)oo * C + ii;
+                        float d00 = dout[(size_t)(bt + 0) * OC + oo];
+                        float d10 = dout[(size_t)(bt + 1) * OC + oo];
+                        float d20 = dout[(size_t)(bt + 2) * OC + oo];
+                        float d30 = dout[(size_t)(bt + 3) * OC + oo];
+                        for (int i = 0; i < len; i++) {
+                            float v = w0[i];
+                            di0[i] += v * d00; di1[i] += v * d10;
+                            di2[i] += v * d20; di3[i] += v * d30;
+                        }
+                    }
+                }
+                for (; bt < b_end; bt++) {
+                    float* di0 = dinp + (size_t)bt * C + ii;
+                    const float* d0 = dout + (size_t)bt * OC;
+                    for (int oo = ob; oo < o_end; oo++) {
+                        const float* w0 = weight + (size_t)oo * C + ii;
+                        float d00 = d0[oo];
+                        for (int i = 0; i < len; i++) {
+                            di0[i] += w0[i] * d00;
+                        }
+                    }
                 }
             }
         }
     }
-    // backward into weight/bias, parallelize over output channels OC
-    #pragma omp parallel for
-    for (int o = 0; o < OC; o++) {
-        for (int b = 0; b < B; b++) {
-            for (int t = 0; t < T; t++) {
-                const float* dout_bt = dout + b * T * OC + t * OC;
-                const float* inp_bt = inp + b * T * C + t * C;
-                float* dwrow = dweight + o*C;
-                float d = dout_bt[o];
-                if (dbias != NULL) { dbias[o] += d; }
-                for (int i = 0; i < C; i++) {
-                    dwrow[i] += inp_bt[i] * d;
+
+    // backward into weight/bias, partitioning output channels OC across threads
+    #pragma omp parallel
+    {
+        int tid = 0, nthreads = 1;
+        #ifdef OMP
+        tid = omp_get_thread_num();
+        nthreads = omp_get_num_threads();
+        #endif
+        int oblocks = (OC + 3) / 4;
+        int o_start = (int)(((size_t)oblocks * tid) / nthreads) * 4;
+        int o_end = (int)(((size_t)oblocks * (tid + 1)) / nthreads) * 4;
+        if (o_start > OC) o_start = OC;
+        if (o_end > OC) o_end = OC;
+
+        if (dbias != NULL) {
+            int oo = o_start;
+            for (; oo + 4 <= o_end; oo += 4) {
+                float b0 = dbias[oo + 0], b1 = dbias[oo + 1], b2 = dbias[oo + 2], b3 = dbias[oo + 3];
+                for (int bt = 0; bt < BT; bt++) {
+                    const float* d = dout + (size_t)bt * OC + oo;
+                    b0 += d[0]; b1 += d[1]; b2 += d[2]; b3 += d[3];
+                }
+                dbias[oo + 0] = b0; dbias[oo + 1] = b1; dbias[oo + 2] = b2; dbias[oo + 3] = b3;
+            }
+            for (; oo < o_end; oo++) {
+                float b0 = dbias[oo];
+                for (int bt = 0; bt < BT; bt++) {
+                    b0 += dout[(size_t)bt * OC + oo];
+                }
+                dbias[oo] = b0;
+            }
+        }
+
+        // keep each I_BLK column slice of inp hot in L2 while sweeping output channel tiles
+        for (int ii = 0; ii < C; ii += I_BLK) {
+            int len = (ii + I_BLK < C) ? I_BLK : (C - ii);
+            int oo = o_start;
+            for (; oo + 4 <= o_end; oo += 4) {
+                float* dw0 = dweight + (size_t)(oo + 0) * C + ii;
+                float* dw1 = dweight + (size_t)(oo + 1) * C + ii;
+                float* dw2 = dweight + (size_t)(oo + 2) * C + ii;
+                float* dw3 = dweight + (size_t)(oo + 3) * C + ii;
+                int obt = 0;
+                for (; obt + 4 <= BT; obt += 4) {
+                    const float* d0 = dout + (size_t)(obt + 0) * OC + oo;
+                    const float* d1 = dout + (size_t)(obt + 1) * OC + oo;
+                    const float* d2 = dout + (size_t)(obt + 2) * OC + oo;
+                    const float* d3 = dout + (size_t)(obt + 3) * OC + oo;
+                    matmul_backward_acc4x4(
+                        dw0, dw1, dw2, dw3,
+                        inp + (size_t)(obt + 0) * C + ii,
+                        inp + (size_t)(obt + 1) * C + ii,
+                        inp + (size_t)(obt + 2) * C + ii,
+                        inp + (size_t)(obt + 3) * C + ii,
+                        d0[0], d1[0], d2[0], d3[0],
+                        d0[1], d1[1], d2[1], d3[1],
+                        d0[2], d1[2], d2[2], d3[2],
+                        d0[3], d1[3], d2[3], d3[3], len);
+                }
+                for (; obt < BT; obt++) {
+                    const float* x0 = inp + (size_t)obt * C + ii;
+                    const float* d0 = dout + (size_t)obt * OC + oo;
+                    float d00 = d0[0], d01 = d0[1], d02 = d0[2], d03 = d0[3];
+                    for (int i = 0; i < len; i++) {
+                        float a = x0[i];
+                        dw0[i] += a * d00; dw1[i] += a * d01;
+                        dw2[i] += a * d02; dw3[i] += a * d03;
+                    }
+                }
+            }
+            for (; oo < o_end; oo++) {
+                float* dw0 = dweight + (size_t)oo * C + ii;
+                for (int bt = 0; bt < BT; bt++) {
+                    const float* x0 = inp + (size_t)bt * C + ii;
+                    float d00 = dout[(size_t)bt * OC + oo];
+                    for (int i = 0; i < len; i++) {
+                        dw0[i] += x0[i] * d00;
+                    }
                 }
             }
         }
