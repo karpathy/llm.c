@@ -36,6 +36,108 @@ int check_tensor(float *a, float *b, int n, const char* label) {
     return ok;
 }
 
+static int test_matmul_edge_cases(void) {
+    // Cover tiled blocks, O_BLK=64 and I_BLK=256 boundaries, non-multiple tails,
+    // NULL vs non-NULL bias/dbias, and non-zero initial gradient accumulation.
+    const int cases[][5] = {
+        {1, 1, 1, 1, 1},
+        {1, 1, 1, 1, 0},
+        {1, 7, 17, 65, 1},
+        {1, 7, 17, 65, 0},
+        {2, 4, 17, 65, 1},
+        {2, 4, 260, 68, 1},
+        {2, 4, 260, 68, 0},
+        {2, 5, 270, 70, 1},
+        {2, 5, 270, 70, 0},
+    };
+    int ncases = (int)(sizeof(cases) / sizeof(cases[0]));
+    int ok = 1;
+    for (int ci = 0; ci < ncases; ci++) {
+        int B = cases[ci][0], T = cases[ci][1], C = cases[ci][2], OC = cases[ci][3], use_bias = cases[ci][4];
+        int BT = B * T;
+        float* inp = (float*)mallocCheck((size_t)BT * C * sizeof(float));
+        float* weight = (float*)mallocCheck((size_t)OC * C * sizeof(float));
+        float* bias = use_bias ? (float*)mallocCheck((size_t)OC * sizeof(float)) : NULL;
+        float* out = (float*)mallocCheck((size_t)BT * OC * sizeof(float));
+        float* out_ref = (float*)mallocCheck((size_t)BT * OC * sizeof(float));
+        float* dout = (float*)mallocCheck((size_t)BT * OC * sizeof(float));
+        float* dinp = (float*)mallocCheck((size_t)BT * C * sizeof(float));
+        float* dinp_ref = (float*)mallocCheck((size_t)BT * C * sizeof(float));
+        float* dweight = (float*)mallocCheck((size_t)OC * C * sizeof(float));
+        float* dweight_ref = (float*)mallocCheck((size_t)OC * C * sizeof(float));
+        float* dbias = use_bias ? (float*)mallocCheck((size_t)OC * sizeof(float)) : NULL;
+        float* dbias_ref = use_bias ? (float*)mallocCheck((size_t)OC * sizeof(float)) : NULL;
+
+        for (int i = 0; i < BT * C; i++) {
+            inp[i] = ((float)((i * 37 + ci * 13) % 97) - 48.0f) * 0.02f;
+            dinp[i] = dinp_ref[i] = ((float)((i * 19 + 5) % 53) - 26.0f) * 0.01f;
+        }
+        for (int i = 0; i < OC * C; i++) {
+            weight[i] = ((float)((i * 29 + ci * 7) % 89) - 44.0f) * 0.02f;
+            dweight[i] = dweight_ref[i] = ((float)((i * 17 + 3) % 47) - 23.0f) * 0.01f;
+        }
+        for (int i = 0; i < BT * OC; i++) {
+            dout[i] = ((float)((i * 41 + ci * 11) % 83) - 41.0f) * 0.02f;
+        }
+        if (use_bias) {
+            for (int o = 0; o < OC; o++) {
+                bias[o] = ((float)((o * 23 + 1) % 61) - 30.0f) * 0.02f;
+                dbias[o] = dbias_ref[o] = ((float)((o * 13 + 7) % 43) - 21.0f) * 0.01f;
+            }
+        }
+
+        matmul_forward(out, inp, weight, bias, B, T, C, OC);
+        matmul_forward_naive(out_ref, inp, weight, bias, B, T, C, OC);
+        for (int i = 0; i < BT * OC; i++) {
+            if (fabsf(out[i] - out_ref[i]) > 1e-4f) {
+                printf("MATMUL_FWD MISMATCH case %d idx %d: %f vs %f\n", ci, i, out[i], out_ref[i]);
+                ok = 0;
+                break;
+            }
+        }
+
+        matmul_backward(dinp, dweight, dbias, dout, inp, weight, B, T, C, OC);
+        for (int bt = 0; bt < BT; bt++) {
+            for (int o = 0; o < OC; o++) {
+                float d = dout[(size_t)bt * OC + o];
+                if (use_bias) dbias_ref[o] += d;
+                for (int i = 0; i < C; i++) {
+                    dinp_ref[(size_t)bt * C + i] += weight[(size_t)o * C + i] * d;
+                    dweight_ref[(size_t)o * C + i] += inp[(size_t)bt * C + i] * d;
+                }
+            }
+        }
+        for (int i = 0; i < BT * C; i++) {
+            if (fabsf(dinp[i] - dinp_ref[i]) > 1e-4f) {
+                printf("MATMUL_BWD DINP MISMATCH case %d idx %d: %f vs %f\n", ci, i, dinp[i], dinp_ref[i]);
+                ok = 0;
+                break;
+            }
+        }
+        for (int i = 0; i < OC * C; i++) {
+            if (fabsf(dweight[i] - dweight_ref[i]) > 1e-4f) {
+                printf("MATMUL_BWD DWEIGHT MISMATCH case %d idx %d: %f vs %f\n", ci, i, dweight[i], dweight_ref[i]);
+                ok = 0;
+                break;
+            }
+        }
+        if (use_bias) {
+            for (int o = 0; o < OC; o++) {
+                if (fabsf(dbias[o] - dbias_ref[o]) > 1e-4f) {
+                    printf("MATMUL_BWD DBIAS MISMATCH case %d idx %d: %f vs %f\n", ci, o, dbias[o], dbias_ref[o]);
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+
+        free(inp); free(weight); free(bias); free(out); free(out_ref); free(dout);
+        free(dinp); free(dinp_ref); free(dweight); free(dweight_ref); free(dbias); free(dbias_ref);
+    }
+    printf("matmul edge cases ok: %d\n", ok);
+    return ok;
+}
+
 int main(int argc, char *argv[]) {
 
     // build the GPT-2 model from a checkpoint
@@ -83,7 +185,7 @@ int main(int argc, char *argv[]) {
     fcloseCheck(state_file);
 
     // overall OK signal for the test
-    int allok = 1;
+    int allok = test_matmul_edge_cases();
 
     // let's do 10 training iterations, following the pytorch code
     float expected_losses[10] = {
